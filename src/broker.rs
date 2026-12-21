@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -201,6 +204,15 @@ pub struct JobStatus {
     pub result: Option<TaskResult>,
 }
 
+pub(crate) enum WaitOutcome {
+    Finished(TaskResult),
+    TimedOut {
+        phase: JobPhase,
+        last_error: Option<String>,
+    },
+    Cancelled,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Reservation {
     job_id: String,
@@ -278,6 +290,17 @@ impl Broker {
         idempotency_key: Option<String>,
         lock_key: Option<String>,
     ) -> Result<JobRecord> {
+        let value = serde_json::from_reader(io::BufReader::new(fs::File::open(input)?))?;
+        self.submit_value(target, value, idempotency_key, lock_key)
+    }
+
+    pub(crate) fn submit_value(
+        &self,
+        target: String,
+        value: serde_json::Value,
+        idempotency_key: Option<String>,
+        lock_key: Option<String>,
+    ) -> Result<JobRecord> {
         safe_id(&target)?;
         self.paths.prepare()?;
         let codex = self.config()?;
@@ -286,8 +309,6 @@ impl Broker {
                 "the configured Hub is reserved for thread creation",
             ));
         }
-        let value: serde_json::Value =
-            serde_json::from_reader(io::BufReader::new(fs::File::open(input)?))?;
         let (mut request, identity) = if value.get("schema_version").is_some() {
             let spec: TaskSpec = serde_json::from_value(value)?;
             spec.validate()?;
@@ -404,12 +425,34 @@ impl Broker {
     }
 
     pub fn wait(&self, initial: &JobRecord, seconds: u64) -> Result<TaskResult> {
+        match self.wait_with_cancel(initial, seconds, &AtomicBool::new(false))? {
+            WaitOutcome::Finished(result) => Ok(result),
+            WaitOutcome::TimedOut { last_error, .. } => {
+                let detail = last_error.map_or_else(
+                    || "wait timed out".to_string(),
+                    |error| format!("wait timed out ({error})"),
+                );
+                Err(unfinished(initial, &detail))
+            }
+            WaitOutcome::Cancelled => unreachable!("CLI wait does not receive cancellation"),
+        }
+    }
+
+    pub(crate) fn wait_with_cancel(
+        &self,
+        initial: &JobRecord,
+        seconds: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<WaitOutcome> {
         let deadline = deadline(seconds)?;
         loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(WaitOutcome::Cancelled);
+            }
             let status = self.status(&initial.job_id)?;
             let record = &status.job;
             if matches!(record.phase, JobPhase::Completed | JobPhase::Failed) {
-                return status.result.ok_or_else(|| {
+                return status.result.map(WaitOutcome::Finished).ok_or_else(|| {
                     unfinished(
                         record,
                         record
@@ -432,14 +475,46 @@ impl Broker {
                 }
             }
             if Instant::now() >= deadline {
-                let detail = record.last_error.as_ref().map_or_else(
-                    || "wait timed out".to_string(),
-                    |error| format!("wait timed out ({error})"),
-                );
-                return Err(unfinished(record, &detail));
+                return Ok(WaitOutcome::TimedOut {
+                    phase: record.phase,
+                    last_error: record.last_error.clone(),
+                });
             }
             pause(deadline);
         }
+    }
+
+    /// Launch the same detached runner for CLI and MCP jobs. The runner takes
+    /// the job lock before dispatch so repeated waits can safely request recovery.
+    pub fn ensure_runner(&self, job: &JobRecord) -> Result<()> {
+        if matches!(job.phase, JobPhase::Completed | JobPhase::Failed) {
+            return Ok(());
+        }
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["execute-job", &job.job_id])
+            .env("CODEX_DELEGATE_HOME", &self.paths.home)
+            .env("CODEX_DELEGATE_EXCHANGE_DIR", &self.paths.exchange)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // setsid is async-signal-safe. The runner outlives the caller and must
+        // never keep its stdio pipes open.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|error| unfinished(job, &format!("could not launch runner: {error}")))?;
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
 
     /// The CLI invokes this inside an independent process. Only one runner can

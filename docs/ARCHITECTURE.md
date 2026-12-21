@@ -59,3 +59,4 @@ All implementation PRs must uphold these six invariants:
   - Newline-delimited JSON-RPC over `stdin`/`stdout`; all diagnostics go strictly to `stderr`.
   - Dedicated reader + serialized writer + concurrent worker tasks so `delegate_wait` never blocks `ping`, `notifications/cancelled`, or `delegate_status`.
   - Client disconnect or cancellation ends only the wait request; the underlying job remains persisted and queryable via `status` / `wait`.
+  - Request frames are limited to 1 MiB. Tool JSON is limited to 256 KiB before duplication into the text and structured content fields. The server allows 14 general tool workers and reserves two separate workers for persisted status reads. Excess tool calls receive a retryable `server_busy` error.
