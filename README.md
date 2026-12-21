@@ -11,9 +11,23 @@ Deterministic macOS broker and stdio MCP server for delegating long-running Comp
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design specification and hardening invariants.
 
-## CLI
+## Install
 
-Keep Codex Desktop running with a native Hub thread. Initialize the broker with its thread ID and create a worker for a registered local project.
+Download the archive for your Mac and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Joey-Tools/codex-delegate/releases). Choose `aarch64-apple-darwin` for Apple Silicon or `x86_64-apple-darwin` for Intel. Both binaries target macOS 11 or later. Run the broker on a Mac with a compatible Codex Desktop installation.
+
+```sh
+archive=codex-delegate-aarch64-apple-darwin.tar.gz
+grep -F "  $archive" SHA256SUMS.txt | shasum -a 256 -c &&
+  tar -xzf "$archive" &&
+  mkdir -p "$HOME/.local/bin" &&
+  install -m 755 codex-delegate "$HOME/.local/bin/codex-delegate"
+```
+
+Add `~/.local/bin` to your shell's `PATH`, or use the absolute binary path in desktop MCP settings. From a source checkout, install with `cargo install --path .`.
+
+## Quickstart
+
+Keep Codex Desktop running and create a native thread to serve as the Hub. Copy its thread ID into `hub_thread_id`. From a local project registered in Codex Desktop, initialize the broker and create a worker. Copy the returned `thread_id` into `worker_thread_id`.
 
 ```sh
 codex-delegate init --hub-thread "$hub_thread_id"
@@ -46,7 +60,57 @@ A repeated idempotency key returns the original job for the same target and norm
 
 Use `--thread new` with `target_cwd` in the input to spawn and verify a worker before dispatching. Projectless creation requires explicit `allow_projectless: true` in the input or `thread create --allow-projectless`.
 
-The CLI uses `~/.codex-delegate` for its ledger and `/tmp/codex-delegate-<uid>` for exchange files. Set `CODEX_DELEGATE_HOME` and `CODEX_DELEGATE_EXCHANGE_DIR` to override those directories. `CODEX_HOME` selects the Codex database directory, and `--codex-bin` selects the queue executable. `mcp` is reserved for the next implementation and exits with code 2.
+The broker uses `~/.codex-delegate` for its ledger and `/tmp/codex-delegate-<uid>` for exchange files. Set `CODEX_DELEGATE_HOME` and `CODEX_DELEGATE_EXCHANGE_DIR` to override those directories. `CODEX_HOME` selects the Codex database directory, and `--codex-bin` selects the queue executable.
+
+## GitHub Copilot Desktop setup
+
+Use the `bash` tool in `mode="async"` to run the command below and collect its JSON when the process completes. This avoids spending tokens on status polling.
+
+```sh
+codex-delegate run --thread "$worker_thread_id" --spec request.json --timeout-sec 600
+```
+
+For optional MCP setup, add a local stdio server with command set to the absolute path of `codex-delegate` and a single argument, `mcp`. Use the same binary and broker environment as the CLI.
+
+## Grok Build Desktop setup
+
+Merge the following entry into `~/.cursor/mcp.json`, then enable the server in Grok Build and check that its tools appear. Substitute the absolute path on your Mac. [Grok Build configuration sources](https://docs.grok.com/build/agents-window/customize-cursor)
+
+```json
+{
+  "mcpServers": {
+    "codex-delegate": {
+      "command": "/Users/yourname/.local/bin/codex-delegate",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Call `delegate_start` with `thread` and an inline `request` or `spec`. Save the returned `job_id` and use it with `delegate_wait`. If you submit with `thread: "new"`, `codex_url` is initially null while the Hub creates a worker. `delegate_status` then exposes the resolved thread ID after creation.
+
+`delegate_wait` defaults to 180 seconds and `delegate_run` to 600 seconds. Both accept up to 900 seconds and return `status: "running"` with the job ID and phase when the wait budget expires. You can wait again on that ID. A cancelled wait or a disconnected MCP client leaves the Desktop job available through `delegate_status` or the CLI. Tool replies provide the same compact JSON in `structuredContent` and `content[0].text`.
+
+Use `delegate_threads` to find workers in the current project or create a new worker via the Hub. Set a common `lock_key` for jobs that share a window or app. Use separate worker threads for independent windows.
+
+## Installing the bundled Worker and Caller skills
+
+Both skill folders are in `skills/` in the release archive and the source checkout. From either location, install the Worker skill for Codex Desktop and the Caller skill for your client.
+
+```sh
+mkdir -p "$HOME/.agents/skills"
+cp -R skills/codex-delegate-worker "$HOME/.agents/skills/"
+
+# GitHub Copilot Desktop
+mkdir -p "$HOME/.copilot/skills"
+cp -R skills/codex-delegate-caller "$HOME/.copilot/skills/"
+
+# Grok Build Desktop
+mkdir -p "$HOME/.cursor/skills"
+cp -R skills/codex-delegate-caller "$HOME/.cursor/skills/"
+```
+
+The [Worker skill](skills/codex-delegate-worker/SKILL.md) defines how to execute a dispatched spec and publish a result. The [Caller skill](skills/codex-delegate-caller/SKILL.md) covers client selection, worker reuse, and resource locks.
 
 ## Development
 
