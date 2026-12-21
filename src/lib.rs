@@ -1,3 +1,4 @@
+pub mod bridge;
 pub mod broker;
 pub mod cli;
 pub mod config;

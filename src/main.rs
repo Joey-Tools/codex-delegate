@@ -12,16 +12,20 @@ fn main() -> ExitCode {
     match execute(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!(
-                "{}",
-                serde_json::json!({"error": error.kind(), "message": error.to_string()})
-            );
+            let response = match &error {
+                BrokerError::Bridge(error) => error.response(),
+                _ => serde_json::json!({"error": error.kind(), "message": error.to_string()}),
+            };
+            eprintln!("{response}");
             ExitCode::FAILURE
         }
     }
 }
 
 fn execute(cli: Cli) -> Result<(), BrokerError> {
+    if let Command::Bridge { action } = cli.command {
+        return emit(&codex_delegate::bridge::run(action)?);
+    }
     let paths = Paths::from_env()?;
     let broker = Broker::new(paths, cli.codex_bin);
     match cli.command {
@@ -87,6 +91,7 @@ fn execute(cli: Cli) -> Result<(), BrokerError> {
         Command::Status { job_id } => emit(&broker.status(&job_id)?),
         Command::ExecuteJob { job_id } => broker.execute(&job_id),
         Command::Mcp => codex_delegate::mcp::serve(broker),
+        Command::Bridge { .. } => unreachable!("bridge handled before broker initialization"),
     }
 }
 

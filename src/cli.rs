@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+use crate::bridge::BridgeCommand;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "codex-delegate",
@@ -68,6 +70,11 @@ pub enum Command {
     Status {
         #[arg(long)]
         job_id: String,
+    },
+    /// Observe Copilot Desktop and Grok Build Desktop sessions.
+    Bridge {
+        #[command(subcommand)]
+        action: BridgeCommand,
     },
     /// Run the newline-delimited JSON-RPC stdio MCP server.
     Mcp,

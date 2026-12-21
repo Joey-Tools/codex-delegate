@@ -45,6 +45,8 @@ pub enum BrokerError {
     Schema(#[from] crate::schema::SchemaError),
     #[error(transparent)]
     Observer(#[from] observer::ObserverError),
+    #[error(transparent)]
+    Bridge(#[from] crate::bridge::BridgeError),
 }
 
 impl BrokerError {
@@ -55,6 +57,7 @@ impl BrokerError {
             Self::Unfinished { .. } => "job_unfinished",
             Self::Io(_) => "io_error",
             Self::Json(_) | Self::Schema(_) => "invalid_schema",
+            Self::Bridge(error) => error.kind(),
             Self::Observer(error) => match error.kind {
                 observer::ErrorKind::DbMissing => "db_missing",
                 observer::ErrorKind::PermissionDenied => "permission_denied",

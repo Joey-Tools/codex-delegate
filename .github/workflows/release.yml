@@ -30,7 +30,7 @@ jobs:
           cargo build --locked --release --target "$TARGET"
           mkdir -p package/docs dist
           cp "target/$TARGET/release/codex-delegate" LICENSE README.md package/
-          cp docs/ARCHITECTURE.md package/docs/
+          cp docs/ARCHITECTURE.md docs/BRIDGE_ARCHITECTURE.md package/docs/
           cp -R skills package/
           tar -czf "dist/codex-delegate-$TARGET.tar.gz" -C package codex-delegate LICENSE README.md docs skills
       - name: Upload archive

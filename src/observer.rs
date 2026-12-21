@@ -26,13 +26,13 @@ pub struct ObserverError {
     pub detail: String,
 }
 
-struct Database {
+pub(crate) struct Database {
     path: PathBuf,
     connection: Option<((u64, u64), Connection)>,
 }
 
 impl Database {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self {
             path: Path::new(".").join(path),
             connection: None,
@@ -83,8 +83,13 @@ impl Database {
                     return error.kind;
                 }
                 // A read-only WAL connection also needs access to its sidecars.
-                let wal = self.path.with_extension("sqlite-wal");
-                let shm = self.path.with_extension("sqlite-shm");
+                let sidecar = |suffix| {
+                    let mut name = self.path.as_os_str().to_os_string();
+                    name.push(suffix);
+                    PathBuf::from(name)
+                };
+                let wal = sidecar("-wal");
+                let shm = sidecar("-shm");
                 if [&self.path, &wal, &shm].iter().any(|path| {
                     std::fs::File::open(path)
                         .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
@@ -106,7 +111,7 @@ impl Database {
         }
     }
 
-    fn read<T>(
+    pub(crate) fn read<T>(
         &mut self,
         query: impl Fn(&Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, ObserverError> {

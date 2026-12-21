@@ -1,6 +1,6 @@
 [package]
 name = "codex-delegate"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Deterministic macOS broker and stdio MCP server for delegating Computer Use and verification tasks to native Codex Desktop threads"
 license = "MIT"
