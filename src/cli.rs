@@ -9,6 +9,9 @@ use clap::{Parser, Subcommand};
     about = "Deterministic local broker and stdio MCP server for delegating tasks to Codex Desktop"
 )]
 pub struct Cli {
+    /// Override the configured Codex CLI executable.
+    #[arg(long, global = true)]
+    pub codex_bin: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -19,8 +22,6 @@ pub enum Command {
     Init {
         #[arg(long)]
         hub_thread: String,
-        #[arg(long)]
-        codex_bin: Option<PathBuf>,
     },
     /// Manage reusable Codex Desktop worker threads.
     Thread {
@@ -32,7 +33,7 @@ pub enum Command {
         /// Existing Codex Desktop thread ID, or "new" to spawn via Hub.
         #[arg(long)]
         thread: String,
-        /// Path to a TaskSpec JSON file.
+        /// Path to a TaskRequest or TaskSpec v1 JSON file.
         #[arg(long)]
         spec: PathBuf,
         /// Optional caller idempotency key.
@@ -70,6 +71,8 @@ pub enum Command {
     },
     /// Run the newline-delimited JSON-RPC stdio MCP server.
     Mcp,
+    #[command(hide = true)]
+    ExecuteJob { job_id: String },
 }
 
 #[derive(Debug, Subcommand)]
