@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,9 @@ pub struct ThreadEntry {
     pub cwd: String,
     pub title: String,
     pub project_id: Option<String>,
+    // Recorded only after verifying a broker-spawned projectless child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) projectless_codex_home: Option<PathBuf>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: DateTime<Utc>,
     pub label: Option<String>,

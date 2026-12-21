@@ -1,6 +1,7 @@
 use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use thiserror::Error;
 
 pub const SCHEMA_VERSION_V1: &str = "v1";
@@ -97,6 +98,17 @@ pub enum ResultStatus {
     Error,
 }
 
+impl ResultStatus {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Pass,
+        Self::Fail,
+        Self::BlockedNeedsUser,
+        Self::Incomplete,
+        Self::Timeout,
+        Self::Error,
+    ];
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckResult {
     pub id: String,
@@ -121,6 +133,69 @@ pub struct TaskResult {
 }
 
 impl TaskResult {
+    pub(crate) const REQUIRED_FIELDS: [&str; 6] = [
+        "schema_version",
+        "job_id",
+        "attempt_id",
+        "thread_id",
+        "status",
+        "summary",
+    ];
+
+    pub(crate) fn json_schema() -> Value {
+        let nonblank = json!({"type": "string", "pattern": r"\S"});
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "TaskResult v1",
+            "type": "object",
+            "required": Self::REQUIRED_FIELDS,
+            "properties": {
+                "schema_version": {"const": SCHEMA_VERSION_V1},
+                "job_id": {"type": "string", "description": "Copy job_id from spec.json."},
+                "attempt_id": {"type": "string", "description": "Copy attempt_id from spec.json."},
+                "thread_id": {"type": "string", "description": "Use the thread ID in the dispatch message."},
+                "status": {"type": "string", "enum": ResultStatus::ALL},
+                "summary": nonblank,
+                "checks": {
+                    "type": "array",
+                    "default": [],
+                    "description": "Each check must have a distinct id.",
+                    "items": {
+                        "type": "object",
+                        "required": ["id", "passed", "evidence"],
+                        "properties": {
+                            "id": nonblank,
+                            "passed": {"type": "boolean"},
+                            "evidence": nonblank
+                        }
+                    }
+                },
+                "failed_artifacts": {
+                    "type": "array",
+                    "default": [],
+                    "items": {
+                        "type": "string",
+                        "description": "Use a nonblank path relative to the spec's artifacts_dir. No absolute paths, '..' components, or NUL characters. Include at least one file or directory name.",
+                        "pattern": r"\S",
+                        "not": {"pattern": r"^/|(^|/)\.\.(/|$)|^\.(?:/+\.)*/*$|\u0000"}
+                    }
+                },
+                "next_action_hint": {"type": ["string", "null"]}
+            },
+            "examples": [{
+                "schema_version": SCHEMA_VERSION_V1,
+                "job_id": "example-job",
+                "attempt_id": "example-attempt",
+                "thread_id": "example-thread",
+                "status": ResultStatus::Fail,
+                "summary": "The dashboard did not load.",
+                "checks": [{"id": "dashboard-visible", "passed": false, "evidence": "The page displayed an error banner."}],
+                "failed_artifacts": ["screenshots/dashboard.png"],
+                "next_action_hint": "Inspect the dashboard request."
+            }]
+        })
+    }
+
     pub fn validate_for(
         &self,
         expected_job_id: &str,

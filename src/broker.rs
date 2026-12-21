@@ -23,6 +23,7 @@ use crate::schema::{
 
 const POLL: Duration = Duration::from_millis(50);
 const RESULT_GRACE: Duration = Duration::from_millis(300);
+const RESULT_SCHEMA_FILE: &str = "result-schema.json";
 pub const DEFAULT_TIMEOUT: u64 = 900;
 
 #[derive(Debug, thiserror::Error)]
@@ -381,6 +382,10 @@ impl Broker {
         private_dir(&exchange)?;
         private_dir(&exchange.join("artifacts"))?;
         write_json(&exchange.join("spec.json"), spec)?;
+        write_json(
+            &exchange.join(RESULT_SCHEMA_FILE),
+            &TaskResult::json_schema(),
+        )?;
         self.persist(&mut ledger)?;
         Ok(ledger.record)
     }
@@ -502,15 +507,25 @@ impl Broker {
             let info = observer
                 .thread(&thread_id)?
                 .ok_or_else(|| invalid(format!("thread {thread_id} was not found")))?;
-            verify_thread(
-                &info,
-                match &ledger.plan {
-                    Plan::Task { spec, .. } if !spec.allow_projectless => {
-                        spec.target_cwd.as_deref()
-                    }
-                    _ => None,
-                },
-            )?;
+            let mut expected_cwd = None;
+            if let Plan::Task { spec, .. } = &ledger.plan {
+                expected_cwd = spec.target_cwd.as_deref();
+                if spec.allow_projectless
+                    && expected_cwd.is_some_and(|cwd| cwd != info.cwd)
+                    && registry::read(&self.paths.home)?
+                        .get(&thread_id)
+                        .is_some_and(|entry| {
+                            entry.thread_id == info.id
+                                && entry.cwd == info.cwd
+                                && entry.project_id.is_none()
+                                && entry.projectless_codex_home.as_ref()
+                                    == Some(&ledger.codex.codex_home)
+                        })
+                {
+                    expected_cwd = None;
+                }
+            }
+            verify_thread(&info, expected_cwd)?;
             let message = self.message(ledger)?;
             if Instant::now() >= deadline {
                 return Err(unfinished(
@@ -770,7 +785,10 @@ impl Broker {
                 "Hub receipt did not identify a separate child thread",
             ));
         }
-        let project_id = receipt.project_id.filter(|id| !id.trim().is_empty());
+        let project_id = receipt.project_id;
+        if project_id.as_ref().is_some_and(|id| id.trim().is_empty()) {
+            return Err(invalid("Hub receipt supplied an empty project ID"));
+        }
         if let Some(cached) = request
             .cwd
             .as_ref()
@@ -833,6 +851,9 @@ impl Broker {
             cwd: info.cwd,
             title: info.title,
             project_id: project_id.clone(),
+            projectless_codex_home: project_id
+                .is_none()
+                .then(|| ledger.codex.codex_home.clone()),
             created_at: threads
                 .get(child)
                 .map_or_else(Utc::now, |entry| entry.created_at),
@@ -995,13 +1016,29 @@ impl Broker {
     fn message(&self, ledger: &mut Ledger) -> Result<String> {
         let marker = marker(&ledger.record.job_id, &ledger.record.attempt_id);
         match &ledger.plan {
-            Plan::Task { spec, .. } => Ok(format!(
-                "{marker}\nRead the TaskSpec v1 at {} and perform the task. Write a TaskResult v1 with the spec's job_id and attempt_id and thread_id {}. Use only relative paths in failed_artifacts. Write the JSON to {} and atomically rename it to {} in the same directory. Put any requested artifacts under the spec's artifacts_dir.",
-                serde_json::to_string(&ledger.record.exchange_dir.join("spec.json"))?,
-                serde_json::to_string(&ledger.record.thread_id)?,
-                serde_json::to_string(&ledger.record.exchange_dir.join("result.json.tmp"))?,
-                serde_json::to_string(&spec.result_path)?,
-            )),
+            Plan::Task { spec, .. } => {
+                let exchange = &ledger.record.exchange_dir;
+                let schema_path = exchange.join(RESULT_SCHEMA_FILE);
+                // Jobs submitted by an older broker can still be awaiting their first dispatch.
+                if !schema_path.try_exists()? {
+                    write_json(&schema_path, &TaskResult::json_schema())?;
+                }
+                Ok(format!(
+                    "{marker}\nRead the TaskSpec v1 at {} and perform the task. Follow the TaskResult v1 JSON Schema and example at {}. \
+                     Required fields: {}. Set schema_version to \"{SCHEMA_VERSION_V1}\", copy job_id and attempt_id from the spec, and use thread_id {}. \
+                     Permitted status values: {}. Provide a nonblank summary. \
+                     If included, checks is an array of objects with id, passed (boolean), and evidence. \
+                     Use paths relative to the spec's artifacts_dir in failed_artifacts and put requested artifacts in that directory. \
+                     Write the JSON to {} and atomically rename it to {} in the same directory.",
+                    serde_json::to_string(&exchange.join("spec.json"))?,
+                    serde_json::to_string(&schema_path)?,
+                    serde_json::to_string(&TaskResult::REQUIRED_FIELDS)?,
+                    serde_json::to_string(&ledger.record.thread_id)?,
+                    serde_json::to_string(&ResultStatus::ALL)?,
+                    serde_json::to_string(&exchange.join("result.json.tmp"))?,
+                    serde_json::to_string(&spec.result_path)?,
+                ))
+            }
             Plan::Spawn { request } => {
                 let config: Config = read_json(&self.paths.config())?;
                 let project = if self.same_project_scope(&config, &ledger.codex)? {

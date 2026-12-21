@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use codex_delegate::broker::Broker;
 use codex_delegate::config::Paths;
 use codex_delegate::lock::Locks;
+use codex_delegate::schema::TaskResult;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use support::{HISTORY_DDL, QUEUE_DDL, STATE_DDL, wal_db};
@@ -204,6 +205,85 @@ fn run_materializes_request_and_reuses_same_normalized_idempotency_key() {
 }
 
 #[test]
+fn worker_receives_the_result_schema_and_inline_contract() {
+    let f = Fixture::new();
+    let result = f.submit("run", "worker", json!({"goal":"verify the page"}), &[]);
+    let job = result["job_id"].as_str().unwrap();
+    let schema_path = f.path(&format!("exchange/jobs/{job}/result-schema.json"));
+    let schema: Value = serde_json::from_slice(&fs::read(&schema_path).unwrap()).unwrap();
+    let required = [
+        "schema_version",
+        "job_id",
+        "attempt_id",
+        "thread_id",
+        "status",
+        "summary",
+    ];
+    let statuses = [
+        "pass",
+        "fail",
+        "blocked_needs_user",
+        "incomplete",
+        "timeout",
+        "error",
+    ];
+    assert_eq!(schema["required"], json!(required));
+    assert_eq!(schema["properties"]["status"]["enum"], json!(statuses));
+    assert_eq!(
+        schema["properties"]["checks"]["items"]["required"],
+        json!(["id", "passed", "evidence"])
+    );
+    assert_eq!(
+        schema["properties"]["checks"]["items"]["properties"]["passed"]["type"],
+        "boolean"
+    );
+    let artifact = &schema["properties"]["failed_artifacts"]["items"];
+    assert_eq!(artifact["type"], "string");
+    assert!(
+        artifact["description"]
+            .as_str()
+            .unwrap()
+            .contains("relative")
+    );
+
+    let example = &schema["examples"][0];
+    let decoded: TaskResult = serde_json::from_value(example.clone()).unwrap();
+    decoded
+        .validate_for("example-job", "example-attempt", "example-thread")
+        .unwrap();
+    for field in required {
+        let mut missing = example.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(
+            serde_json::from_value::<TaskResult>(missing).is_err(),
+            "{field}"
+        );
+    }
+    let mut minimal = example.clone();
+    minimal
+        .as_object_mut()
+        .unwrap()
+        .retain(|field, _| required.contains(&field.as_str()));
+    for status in statuses {
+        minimal["status"] = json!(status);
+        serde_json::from_value::<TaskResult>(minimal.clone()).unwrap();
+    }
+    minimal["status"] = json!("success");
+    assert!(serde_json::from_value::<TaskResult>(minimal).is_err());
+
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(f.path(&format!("broker/jobs/{job}/job.json"))).unwrap())
+            .unwrap();
+    let message = ledger["dispatch_message"].as_str().unwrap();
+    let path = serde_json::to_string(&schema_path).unwrap();
+    let fields = serde_json::to_string(&required).unwrap();
+    let statuses = serde_json::to_string(&statuses).unwrap();
+    assert!(message.contains(&path));
+    assert!(message.contains(&format!("Required fields: {fields}.")));
+    assert!(message.contains(&format!("Permitted status values: {statuses}.")));
+}
+
+#[test]
 fn start_archives_early_but_keeps_resource_and_thread_locks() {
     let f = Fixture::new();
     let job = f.submit(
@@ -395,6 +475,51 @@ fn hub_create_checks_project_cwd_and_new_waits_for_child_bootstrap() {
     ]);
     assert!(projectless["project_id"].is_null());
     assert_eq!(f.ok(&["thread", "list"]).as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn cwd_mismatch_only_allows_a_verified_projectless_worker() {
+    let f = Fixture::new();
+    let project_a = f.path("project-a");
+    let project_b = f.path("project-b");
+    let unregistered = f.path("unregistered");
+    for path in [&project_a, &project_b, &unregistered] {
+        fs::create_dir(path).unwrap();
+    }
+    let project_worker = f.ok(&["thread", "create", "--cwd", project_b.to_str().unwrap()]);
+    assert_eq!(project_worker["project_id"], "local-project");
+    let fallback = f.ok(&[
+        "thread",
+        "create",
+        "--cwd",
+        unregistered.to_str().unwrap(),
+        "--allow-projectless",
+    ]);
+    assert!(fallback["project_id"].is_null());
+    assert_ne!(fallback["cwd"], project_a.to_str().unwrap());
+    let fallback = fallback["thread_id"].as_str().unwrap();
+    let request = json!({
+        "goal": "check project A",
+        "target_cwd": project_a,
+        "allow_projectless": true,
+        "timeout_sec": 5
+    });
+
+    let dispatches_before = f.dispatches();
+    for thread in [project_worker["thread_id"].as_str().unwrap(), "worker"] {
+        let input = f.spec(request.clone());
+        let output = f
+            .command(&["run", "--thread", thread, "--spec", input.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cwd mismatch"));
+    }
+    assert_eq!(f.dispatches(), dispatches_before);
+
+    let result = f.submit("run", fallback, request, &[]);
+    assert_eq!(result["thread_id"], fallback);
+    assert_eq!(result["status"], "pass");
 }
 
 #[test]
