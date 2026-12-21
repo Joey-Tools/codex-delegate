@@ -1,0 +1,21 @@
+[package]
+name = "codex-delegate"
+version = "0.1.0"
+edition = "2024"
+description = "Deterministic macOS broker and stdio MCP server for delegating Computer Use and verification tasks to native Codex Desktop threads"
+license = "MIT"
+repository = "https://github.com/Joey-Tools/codex-delegate"
+rust-version = "1.85"
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "v7"] }
+
+[dev-dependencies]
+tempfile = "3"

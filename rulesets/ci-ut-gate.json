@@ -1,0 +1,38 @@
+{
+  "name": "Must Pass CI and UT",
+  "target": "branch",
+  "source_type": "Repository",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": {
+      "include": [
+        "~DEFAULT_BRANCH"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "do_not_enforce_on_create": false,
+        "required_status_checks": [
+          {
+            "context": "Rust",
+            "integration_id": 15368
+          },
+          {
+            "context": "Rust (macOS)",
+            "integration_id": 15368
+          },
+          {
+            "context": "Repository hygiene",
+            "integration_id": 15368
+          }
+        ],
+        "strict_required_status_checks_policy": true
+      }
+    }
+  ],
+  "bypass_actors": []
+}
