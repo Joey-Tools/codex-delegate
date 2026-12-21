@@ -787,3 +787,44 @@ fn bridge_list_all_returns_grok_when_copilot_db_is_missing() {
 
     error(f.bridge(&["list", "--app", "copilot"]), "db_missing");
 }
+
+#[test]
+fn copilot_read_groups_replayed_user_records_into_original_turn() {
+    let f = Fixture::new();
+    let path = f.log("copilot", "s-replay");
+    append(
+        &path,
+        &[
+            user("1", "first turn"),
+            assistant("1", "first reply", false),
+            user("2", "second turn"),
+            assistant("2", "reply before replay", false),
+            user("2", "second turn"),
+            assistant("2", "reply after replay", false),
+        ],
+    );
+
+    let read = f.ok(&[
+        "read",
+        "--app",
+        "copilot",
+        "--session",
+        "s-replay",
+        "--last-turns",
+        "2",
+    ]);
+    let turns = read["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["message_id"], "1");
+    assert_eq!(turns[1]["message_id"], "2");
+    let second_texts = turns[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["text"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        second_texts,
+        ["second turn", "reply before replay", "reply after replay"]
+    );
+}

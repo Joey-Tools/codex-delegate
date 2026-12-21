@@ -438,25 +438,44 @@ fn read_turns(
 ) -> (Vec<Value>, usize) {
     // Group by original submission while consuming the character budget in
     // transcript order. Grok records without a preceding user form a group.
-    let mut users = vec![None];
+    let mut users: Vec<Option<&Record>> = vec![None];
     let mut submissions = HashMap::new();
     let mut interactions = HashMap::new();
+    let mut current_grok_turn = 0usize;
     let mut messages = Vec::new();
     for record in records {
         if app.is_user(record) {
-            users.push(Some(record));
-            if app == App::Copilot {
+            let existing = users
+                .iter()
+                .enumerate()
+                .skip(1)
+                .rev()
+                .find_map(|(index, user)| {
+                    user.filter(|user| app.same_user(user, record))
+                        .map(|_| index)
+                });
+            let (turn, is_replay) = match existing {
+                Some(index) => (index, true),
+                None => {
+                    users.push(Some(record));
+                    (users.len() - 1, false)
+                }
+            };
+            current_grok_turn = turn;
+            if !is_replay && app == App::Copilot {
                 let data = &record.value["data"];
                 if let Some(id) = data["messageId"].as_str().filter(|id| !id.is_empty()) {
-                    submissions.insert(id, users.len() - 1);
+                    submissions.insert(id, turn);
                 }
                 if let Some(id) = data["interactionId"].as_str().filter(|id| !id.is_empty()) {
-                    interactions.insert(id, users.len() - 1);
+                    interactions.insert(id, turn);
                 }
             }
-            if record.start >= after {
+            let original_already_in_window =
+                is_replay && users[turn].is_some_and(|orig| orig.start >= after);
+            if record.start >= after && !original_already_in_window {
                 if let Some(message) = app.message(record) {
-                    messages.push((users.len() - 1, record.start, message));
+                    messages.push((turn, record.start, message));
                 }
             }
         } else if record.start >= after {
@@ -476,7 +495,7 @@ fn read_turns(
                             .as_deref()
                             .and_then(|id| interactions.get(id).copied())
                     }),
-                App::Grok => Some(users.len() - 1)
+                App::Grok => Some(current_grok_turn)
                     .filter(|&index| users[index].is_none_or(|user| grok::linked(user, record))),
             };
             if let Some(turn) = turn {
