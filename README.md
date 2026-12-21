@@ -93,13 +93,34 @@ Call `delegate_start` with `thread` and an inline `request` or `spec`. Save the 
 
 Use `delegate_threads` to find workers in the current project or create a new worker via the Hub. Set a common `lock_key` for jobs that share a window or app. Use separate worker threads for independent windows.
 
-## Installing the bundled Worker and Caller skills
+## Reverse Bridge
 
-Both skill folders are in `skills/` in the release archive and the source checkout. From either location, install the Worker skill for Codex Desktop and the Caller skill for your client.
+Codex Desktop and Codex Remote can discover sessions, read verbatim transcripts, and wait for submissions in GitHub Copilot Desktop or Grok Build Desktop through the read-only `codex-delegate bridge` CLI. The desktop operator uses Computer Use to verify the app, session, and draft before a single paste and submit.
+
+```sh
+codex-delegate bridge list --app copilot
+codex-delegate bridge read --app "$app" --session "$id"
+codex-delegate bridge prepare-send --app "$app" --session "$id" --message-file draft.txt
+# Verify the target and submit the exact draft once in the desktop app.
+codex-delegate bridge wait --app "$app" --session "$id" --after-cursor "$cursor" --expected-sha256 "$hash"
+```
+
+Set `app` to `copilot` or `grok` and copy `cursor` and `expected_sha256` from `prepare-send`. Bridge reports delivery, request state, and observation outcome separately. Answer Copilot questions on their real form and continue with `resume_cursor` and the same hash. A timeout ends observation, so continue waiting on the same submission.
+
+Grok completion requires a stop receipt for the submission's generation. When the transcript provides only a submission timestamp, a `beforeSubmitPrompt` receipt carrying that timestamp identifies the generation. Grok's `--active-only` filter requires a matching activity receipt from the preceding five minutes.
+
+Use `read --offset-chars` and `--max-chars` with `next_offset_chars` to fetch large replies. Offsets count Unicode scalar values across the selected messages in transcript order. Each slice carries its message's record offset, full byte length, and SHA-256. Keep the same filters and confirm the digest when reassembling a message.
+
+The app homes default to `~/.copilot` and `~/.grok`. Use `CODEX_DELEGATE_COPILOT_HOME`, `CODEX_DELEGATE_GROK_HOME`, and `CODEX_DELEGATE_BRIDGE_GROK_HOOKS_DIR` to override the source paths. Optional Grok hook receipts default to `~/.codex-delegate/bridge/grok-hooks`. For details, see the [Reverse Bridge architecture](docs/BRIDGE_ARCHITECTURE.md).
+
+## Installing the bundled skills
+
+The skill folders are in `skills/` in the release archive and the source checkout. From either location, install the Worker and Reverse Bridge relay skills for Codex Desktop and the Caller skill for your client.
 
 ```sh
 mkdir -p "$HOME/.agents/skills"
 cp -R skills/codex-delegate-worker "$HOME/.agents/skills/"
+cp -R skills/codex-bridge-relay "$HOME/.agents/skills/"
 
 # GitHub Copilot Desktop
 mkdir -p "$HOME/.copilot/skills"
@@ -110,7 +131,7 @@ mkdir -p "$HOME/.cursor/skills"
 cp -R skills/codex-delegate-caller "$HOME/.cursor/skills/"
 ```
 
-The [Worker skill](skills/codex-delegate-worker/SKILL.md) defines how to execute a dispatched spec and publish a result. The [Caller skill](skills/codex-delegate-caller/SKILL.md) covers client selection, worker reuse, and resource locks.
+The [Worker skill](skills/codex-delegate-worker/SKILL.md) defines how to execute a dispatched spec and publish a result. The [Caller skill](skills/codex-delegate-caller/SKILL.md) covers client selection, worker reuse, and resource locks. The [Reverse Bridge relay skill](skills/codex-bridge-relay/SKILL.md) covers the operator workflow.
 
 ## Development
 

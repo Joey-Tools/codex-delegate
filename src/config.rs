@@ -107,7 +107,7 @@ pub fn normalize_bin(path: PathBuf) -> io::Result<PathBuf> {
     }
 }
 
-fn user_home() -> io::Result<PathBuf> {
+pub(crate) fn user_home() -> io::Result<PathBuf> {
     env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
