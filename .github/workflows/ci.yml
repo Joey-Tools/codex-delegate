@@ -62,4 +62,4 @@ jobs:
           go install github.com/rhysd/actionlint/cmd/actionlint@latest
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Lint GitHub Actions workflows
-        run: actionlint
+        run: actionlint -ignore 'invalid activity type "stacked" for "pull_request" Webhook event'
