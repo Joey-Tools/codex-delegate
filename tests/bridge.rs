@@ -764,3 +764,26 @@ fn mcp_exposes_only_forward_delegation_tools() {
         ]
     );
 }
+
+#[test]
+fn bridge_list_all_returns_grok_when_copilot_db_is_missing() {
+    let f = Fixture::new();
+    let path = f.log("grok", "grok-only-session");
+    append(
+        &path,
+        &[grok_message(
+            "user",
+            Some("g1"),
+            "2026-03-01T10:00:00Z",
+            json!([{"type":"text","text":"hello grok"}]),
+        )],
+    );
+
+    let all = f.ok(&["list", "--app", "all"]);
+    let sessions = all["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["app"], "grok");
+    assert_eq!(sessions[0]["session_id"], "grok-only-session");
+
+    error(f.bridge(&["list", "--app", "copilot"]), "db_missing");
+}

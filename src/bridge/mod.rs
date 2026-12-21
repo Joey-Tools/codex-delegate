@@ -391,7 +391,11 @@ fn list(app: ListApp, limit: usize, active_only: bool) -> Result<Value> {
         .then(|| App::Copilot.home())
         .transpose()?;
     if let Some(home) = &copilot_home {
-        sessions.extend(copilot::list(home)?);
+        match copilot::list(home) {
+            Ok(found) => sessions.extend(found),
+            Err(error) if matches!(app, ListApp::All) && error.kind == "db_missing" => {}
+            Err(error) => return Err(error),
+        }
     }
     if matches!(app, ListApp::All | ListApp::Grok) {
         sessions.extend(grok::list(&App::Grok.home()?, &hooks_dir()?)?);
