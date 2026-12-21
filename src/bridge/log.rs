@@ -69,7 +69,7 @@ impl BridgeCursor {
             file.seek(SeekFrom::Start(self.byte_offset - 1))?;
             let mut last = [0];
             file.read_exact(&mut last).map_err(short_log)?;
-            if last != [b'\n'] {
+            if last[0] != b'\n' {
                 return Err(BridgeError::new(
                     "invalid_cursor",
                     "offset is not a record boundary",
