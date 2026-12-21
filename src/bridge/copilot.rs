@@ -153,13 +153,19 @@ pub(super) fn path(home: &Path, id: &str) -> Result<std::path::PathBuf> {
 }
 
 pub(super) fn latest_question(records: &[Record]) -> Option<Question> {
-    let start = records.iter().rposition(is_user);
-    match start {
-        Some(index) => pending_question(
-            records[index + 1..]
+    let latest = records.iter().rposition(is_user);
+    match latest {
+        Some(last_index) => {
+            let start = records[..=last_index]
                 .iter()
-                .filter(|record| belongs(&records[index], record)),
-        ),
+                .position(|record| is_user(record) && same_user(record, &records[last_index]))
+                .unwrap_or(last_index);
+            pending_question(
+                records[start + 1..]
+                    .iter()
+                    .filter(|record| belongs(&records[start], record)),
+            )
+        }
         None => pending_question(records.iter()),
     }
 }

@@ -828,3 +828,31 @@ fn copilot_read_groups_replayed_user_records_into_original_turn() {
         ["second turn", "reply before replay", "reply after replay"]
     );
 }
+
+#[test]
+fn copilot_pending_question_survives_replayed_user_record() {
+    let f = Fixture::new();
+    let path = f.log("copilot", "s-ask-replay");
+    append(
+        &path,
+        &[
+            user("1", "ask me"),
+            event(
+                "tool.execution_start",
+                json!({
+                    "toolCallId": "call-replay-ask",
+                    "toolName": "ask_user",
+                    "arguments": {
+                        "message": "Pick an option",
+                        "requestedSchema": {"properties": {"choice": {"type": "string"}}}
+                    }
+                }),
+            ),
+            user("1", "ask me"),
+        ],
+    );
+
+    let prep = f.prep("copilot", "s-ask-replay", "next");
+    assert_eq!(prep["session_state"], "awaiting_user_input");
+    assert!(prep["warning"].as_str().is_some());
+}
