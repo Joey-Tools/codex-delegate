@@ -431,6 +431,48 @@ fn finish_timeout_preserves_the_notice_and_blocks_another_dispatch_until_it_ends
 }
 
 #[test]
+fn reusing_a_finished_worker_reopens_registry_and_clears_archivable_title() {
+    let f = Fixture::new();
+    let cwd = f.path("reopen-project");
+    fs::create_dir(&cwd).unwrap();
+    let first = f.submit(
+        "run",
+        "new",
+        json!({"goal":"Check initial view.", "target_cwd":cwd}),
+        &["--close", "--timeout-sec", "5"],
+    );
+    let tid = first["thread_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        f.registry()[&tid]["title"],
+        "✅ [Archivable] reopen-project: Check initial view."
+    );
+    assert!(f.registry()[&tid]["finished_at"].is_string());
+    assert_eq!(f.ok(&["thread", "list"]), json!([]));
+
+    let followup = f.submit(
+        "run",
+        &tid,
+        json!({"goal":"Re-check after fix.", "target_cwd":cwd}),
+        &["--timeout-sec", "5"],
+    );
+    let job = followup["job_id"].as_str().unwrap();
+    assert_eq!(followup["status"], "pass");
+    let dispatch = f.ledger(job)["dispatch_message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(dispatch.contains("mcp__codex_app__set_thread_title"));
+    assert!(dispatch.contains("reopen-project: Check initial view."));
+    assert_eq!(
+        f.registry()[&tid]["title"],
+        "reopen-project: Check initial view."
+    );
+    assert!(f.registry()[&tid]["finished_at"].is_null());
+    assert!(f.registry()[&tid]["finish_summary"].is_null());
+    assert_eq!(f.ok(&["thread", "list"])[0]["thread_id"], tid);
+}
+
+#[test]
 fn start_archives_early_but_keeps_resource_and_thread_locks() {
     let f = Fixture::new();
     let job = f.submit(

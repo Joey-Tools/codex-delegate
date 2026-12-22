@@ -767,7 +767,12 @@ impl Broker {
                 }
             }
             verify_thread(&info, expected_cwd)?;
-            let message = self.message(ledger)?;
+            let reopened_title = if matches!(ledger.plan, Plan::Task { .. }) {
+                self.reopen_thread_if_finished(&thread_id, &info)?
+            } else {
+                None
+            };
+            let message = self.message(ledger, reopened_title.as_deref())?;
             self.enqueue(ledger, keys, message, deadline)?;
         } else {
             // Queue presence is diagnostic only. An empty queue cannot prove
@@ -1033,10 +1038,50 @@ impl Broker {
                 if summary.is_some() {
                     entry.finish_summary = summary;
                 }
+            } else {
+                entry.finished_at = None;
+                entry.finish_summary = None;
+                if has_archivable_prefix(&entry.title) {
+                    entry.title = strip_archivable_prefix(
+                        Some(entry.title.as_str()),
+                        Some(entry.cwd.as_str()),
+                        &entry.thread_id,
+                    );
+                }
             }
             registry::write(&self.paths.home, &threads)?;
         }
         Ok(())
+    }
+
+    fn reopen_thread_if_finished(
+        &self,
+        thread_id: &str,
+        info: &ThreadInfo,
+    ) -> Result<Option<String>> {
+        let _catalog = self.catalog_lock()?;
+        let mut threads = registry::read(&self.paths.home)?;
+        let entry_retired = threads.get(thread_id).is_some_and(|entry| {
+            entry.finished_at.is_some() || has_archivable_prefix(&entry.title)
+        });
+        let info_archivable = has_archivable_prefix(&info.title);
+        if !entry_retired && !info_archivable {
+            return Ok(None);
+        }
+        let current_title = threads
+            .get(thread_id)
+            .map(|entry| entry.title.as_str())
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| (!info.title.trim().is_empty()).then_some(info.title.as_str()));
+        let restored = strip_archivable_prefix(current_title, Some(info.cwd.as_str()), thread_id);
+        if let Some(entry) = threads.get_mut(thread_id) {
+            entry.finished_at = None;
+            entry.finish_summary = None;
+            entry.title = restored.clone();
+            entry.last_used_at = Utc::now();
+            registry::write(&self.paths.home, &threads)?;
+        }
+        Ok(Some(restored))
     }
 
     fn finish_spawn(
@@ -1334,7 +1379,7 @@ impl Broker {
         Ok(())
     }
 
-    fn message(&self, ledger: &mut Ledger) -> Result<String> {
+    fn message(&self, ledger: &mut Ledger, reopened_title: Option<&str>) -> Result<String> {
         let marker = marker(&ledger.record.job_id, &ledger.record.attempt_id);
         if let Plan::Spawn { request } = &mut ledger.plan {
             // A pending spawn persisted before titles became mandatory may lack one.
@@ -1359,6 +1404,15 @@ impl Broker {
                     write_json(&schema_path, &TaskResult::json_schema())?;
                 }
                 let job_id = &ledger.record.job_id;
+                let reopen_instruction = match reopened_title {
+                    Some(restored) => format!(
+                        "First, restore this reopened thread's sidebar title by calling mcp__codex_app__set_thread_title \
+                         with source=\"codex\", threadId={}, title={} (skip silently if unavailable). ",
+                        serde_json::to_string(&ledger.record.thread_id)?,
+                        serde_json::to_string(restored)?,
+                    ),
+                    None => String::new(),
+                };
                 let completion_instruction = if *close_on_complete {
                     let current_title = title.clone().or_else(|| {
                         registry::read(&self.paths.home)
@@ -1392,7 +1446,7 @@ impl Broker {
                     )
                 };
                 Ok(format!(
-                    "{marker}\nRead the TaskSpec v1 at {} and perform the task. Follow the TaskResult v1 JSON Schema and example at {}. \
+                    "{marker}\n{reopen_instruction}Read the TaskSpec v1 at {} and perform the task. Follow the TaskResult v1 JSON Schema and example at {}. \
                      Required fields: {}. Set schema_version to \"{SCHEMA_VERSION_V1}\", copy job_id and attempt_id from the spec, and use thread_id {}. \
                      Permitted status values: {}. Provide a nonblank summary. \
                      If included, checks is an array of objects with id, passed (boolean), and evidence. \
@@ -1697,6 +1751,33 @@ pub fn derive_thread_title(
         }
     });
     truncate_title(title)
+}
+
+fn has_archivable_prefix(title: &str) -> bool {
+    let collapsed = collapse_whitespace(title);
+    collapsed.starts_with("✅ [Archivable] ") || collapsed.starts_with("[Archivable] ")
+}
+
+fn strip_archivable_prefix(
+    current_title: Option<&str>,
+    cwd: Option<&str>,
+    fallback_id: &str,
+) -> String {
+    let cleaned = current_title.map(|value| {
+        let collapsed = collapse_whitespace(value);
+        collapsed
+            .strip_prefix("✅ [Archivable] ")
+            .or_else(|| collapsed.strip_prefix("[Archivable] "))
+            .unwrap_or(&collapsed)
+            .trim()
+            .to_string()
+    });
+    derive_thread_title(
+        cleaned.as_deref().filter(|value| !value.is_empty()),
+        cwd,
+        None,
+        fallback_id,
+    )
 }
 
 pub fn archivable_thread_title(
