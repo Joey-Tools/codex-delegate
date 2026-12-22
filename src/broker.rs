@@ -79,6 +79,8 @@ fn invalid(detail: impl Into<String>) -> BrokerError {
 #[serde(deny_unknown_fields)]
 pub struct TaskRequest {
     pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default = "default_mode")]
     pub mode: TaskMode,
     #[serde(default)]
@@ -111,6 +113,7 @@ impl TaskRequest {
     fn from_spec(spec: &TaskSpec) -> Self {
         Self {
             goal: spec.goal.clone(),
+            title: None,
             mode: spec.mode,
             target_cwd: spec.target_cwd.clone(),
             allow_projectless: spec.allow_projectless,
@@ -194,10 +197,15 @@ enum Plan {
     Task {
         spec: Box<TaskSpec>,
         spawn_job_id: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        close_on_complete: bool,
     },
     Spawn {
         request: SpawnRequest,
     },
+    Finish,
 }
 
 #[derive(Debug, Serialize)]
@@ -266,10 +274,19 @@ impl Broker {
     }
 
     pub fn list(&self, cwd: Option<&Path>) -> Result<Vec<ThreadEntry>> {
+        self.list_with_finished(cwd, false)
+    }
+
+    pub fn list_with_finished(
+        &self,
+        cwd: Option<&Path>,
+        include_finished: bool,
+    ) -> Result<Vec<ThreadEntry>> {
         let cwd = cwd.map(normalize_cwd).transpose()?;
         let threads = registry::read(&self.paths.home)?;
         Ok(threads
             .into_values()
+            .filter(|entry| include_finished || entry.finished_at.is_none())
             .filter(|entry| cwd.as_ref().is_none_or(|cwd| &entry.cwd == cwd))
             .collect())
     }
@@ -285,6 +302,131 @@ impl Broker {
             .ok_or_else(|| unfinished(&ledger.record, "spawn did not complete"))
     }
 
+    pub fn finish_thread(
+        &self,
+        thread_id: String,
+        summary: Option<String>,
+        no_wait: bool,
+        seconds: u64,
+    ) -> Result<serde_json::Value> {
+        self.finish_thread_with_cancel(
+            thread_id,
+            summary,
+            no_wait,
+            seconds,
+            &AtomicBool::new(false),
+        )?
+        .ok_or_else(|| io::Error::other("finish cancelled").into())
+    }
+
+    pub(crate) fn finish_thread_with_cancel(
+        &self,
+        thread_id: String,
+        summary: Option<String>,
+        no_wait: bool,
+        seconds: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<serde_json::Value>> {
+        safe_id(&thread_id)?;
+        let deadline = deadline(seconds)?;
+        let codex = self.config()?;
+        if thread_id == codex.hub_thread_id {
+            return Err(invalid(
+                "the configured Hub is reserved for thread creation",
+            ));
+        }
+        let mut ledger = self.new_ledger(new_id(), new_id(), thread_id, Plan::Finish, codex);
+        let thread_id = ledger.record.thread_id.clone();
+        let keys = [format!("thread-{thread_id}")];
+        let _lock = loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            if Instant::now() >= deadline {
+                return Err(unfinished(
+                    &ledger.record,
+                    "thread lock acquisition timed out",
+                ));
+            }
+            if let Some(lock) = Locks::try_acquire(&self.locks(), &keys, &ledger.record.job_id)? {
+                break lock;
+            }
+            pause(deadline);
+        };
+        let mut observer = Observer::new(&ledger.codex.codex_home);
+        let info = observer
+            .thread(&thread_id)?
+            .ok_or_else(|| invalid(format!("thread {thread_id} was not found")))?;
+        verify_thread(&info, None)?;
+        self.check_prior_intents(&ledger, &keys)?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let summary = summary
+            .map(|value| collapse_whitespace(&value))
+            .filter(|value| !value.is_empty());
+        let suffix = summary
+            .as_ref()
+            .map_or_else(String::new, |value| format!(" ({value})"));
+        let existing_title = registry::read(&self.paths.home)?
+            .get(&thread_id)
+            .map(|entry| entry.title.clone())
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| (!info.title.trim().is_empty()).then(|| info.title.clone()));
+        let archivable_title = archivable_thread_title(
+            existing_title.as_deref(),
+            Some(info.cwd.as_str()),
+            None,
+            &thread_id,
+        );
+        let token = marker(&ledger.record.job_id, &ledger.record.attempt_id);
+        let message = format!(
+            "{token}\nCall mcp__codex_app__set_thread_title with source=\"codex\", threadId={}, title={} (skip silently if unavailable). \
+             Do not run any other tools. Reply with ONLY the following line verbatim:\n\
+             ✅ [codex-delegate] All delegated tasks completed{suffix}. Safe to archive.",
+            serde_json::to_string(&thread_id)?,
+            serde_json::to_string(&archivable_title)?,
+        );
+        self.enqueue(&mut ledger, keys.into(), message, deadline)?;
+        if let Some(error) = &ledger.record.last_error {
+            return Err(unfinished(&ledger.record, error));
+        }
+        let mut updated_info = info;
+        updated_info.title = archivable_title.clone();
+        self.update_thread(&thread_id, Some(updated_info), true, summary)?;
+        if no_wait {
+            return Ok(Some(serde_json::json!({
+                "thread_id": thread_id,
+                "finished": true,
+                "notice_queued": true,
+                "archivable_title": archivable_title,
+                "safe_to_archive": true
+            })));
+        }
+        while !cancelled.load(Ordering::Relaxed) {
+            if let Some(turn) = self.poll_turn(&mut ledger, &mut observer, deadline)? {
+                ledger.record.phase = JobPhase::Completed;
+                self.persist(&mut ledger)?;
+                return Ok(Some(serde_json::json!({
+                    "thread_id": thread_id,
+                    "finished": true,
+                    "notice_turn_id": ledger.record.correlated_turn_id,
+                    "notice_status": turn.status,
+                    "archivable_title": archivable_title,
+                    "safe_to_archive": true
+                })));
+            }
+            if Instant::now() >= deadline {
+                return Err(unfinished(
+                    &ledger.record,
+                    "archive notice did not reach a verified terminal state before the deadline",
+                ));
+            }
+            pause(deadline);
+        }
+        Ok(None)
+    }
+
     /// Persist a job and its exchange spec before an asynchronous runner can act.
     pub fn submit(
         &self,
@@ -293,8 +435,19 @@ impl Broker {
         idempotency_key: Option<String>,
         lock_key: Option<String>,
     ) -> Result<JobRecord> {
+        self.submit_with_close(target, input, idempotency_key, lock_key, false)
+    }
+
+    pub fn submit_with_close(
+        &self,
+        target: String,
+        input: &Path,
+        idempotency_key: Option<String>,
+        lock_key: Option<String>,
+        close_on_complete: bool,
+    ) -> Result<JobRecord> {
         let value = serde_json::from_reader(io::BufReader::new(fs::File::open(input)?))?;
-        self.submit_value(target, value, idempotency_key, lock_key)
+        self.submit_value(target, value, idempotency_key, lock_key, close_on_complete)
     }
 
     pub(crate) fn submit_value(
@@ -303,6 +456,7 @@ impl Broker {
         value: serde_json::Value,
         idempotency_key: Option<String>,
         lock_key: Option<String>,
+        close_on_complete: bool,
     ) -> Result<JobRecord> {
         safe_id(&target)?;
         self.paths.prepare()?;
@@ -351,7 +505,12 @@ impl Broker {
             return Err(invalid("idempotency key must not be empty"));
         }
 
-        let canonical_request = serde_json::to_string(&(&target, &request))?;
+        // Keep reservations made by older versions valid for the default behavior.
+        let canonical_request = if close_on_complete {
+            serde_json::to_string(&(&target, &request, close_on_complete))?
+        } else {
+            serde_json::to_string(&(&target, &request))?
+        };
         let request_hash = fingerprint(&canonical_request);
         let _catalog = self.catalog_lock()?;
         let mut index = self.idempotency()?;
@@ -387,6 +546,7 @@ impl Broker {
             self.require_unused(&job_id, &index)?;
         }
         let exchange = self.paths.exchange_job(&job_id);
+        let title = request.title.take();
         let spec = request.materialize(job_id.clone(), attempt_id.clone(), &exchange)?;
         let spawn_job_id = (target == "new").then(new_id);
         let mut ledger = self.new_ledger(
@@ -396,6 +556,8 @@ impl Broker {
             Plan::Task {
                 spec: Box::new(spec),
                 spawn_job_id,
+                title,
+                close_on_complete,
             },
             codex,
         );
@@ -539,6 +701,7 @@ impl Broker {
         let seconds = match &ledger.plan {
             Plan::Task { spec, .. } => spec.timeout_sec,
             Plan::Spawn { .. } => DEFAULT_TIMEOUT,
+            Plan::Finish => return Err(invalid("finish notices are managed by thread finish")),
         };
         self.drive_until(ledger, deadline(seconds)?)
     }
@@ -604,32 +767,13 @@ impl Broker {
                 }
             }
             verify_thread(&info, expected_cwd)?;
-            let message = self.message(ledger)?;
-            if Instant::now() >= deadline {
-                return Err(unfinished(
-                    &ledger.record,
-                    "execution budget exhausted before dispatch",
-                ));
-            }
-            ledger.record.lock_keys = keys;
-            ledger.record.phase = JobPhase::Queued;
-            ledger.record.dispatch_intent_recorded_at = Some(Utc::now());
-            ledger.record.last_error = None;
-            ledger.dispatch_message = Some(message);
-            self.persist(ledger)?;
-            if let Err(error) = dispatch::queue(
-                &ledger.codex,
-                &thread_id,
-                ledger.dispatch_message.as_deref().expect("intent saved"),
-                deadline,
-            ) {
-                ledger.record.last_error = Some(sanitize(&error.to_string()));
-                self.persist(ledger)?;
-                if matches!(error, dispatch::QueueError::NotStarted { .. }) {
-                    ledger.process_not_started = true;
-                    return Err(unfinished(&ledger.record, &error.to_string()));
-                }
-            }
+            let reopened_title = if matches!(ledger.plan, Plan::Task { .. }) {
+                self.reopen_thread_if_finished(&thread_id, &info)?
+            } else {
+                None
+            };
+            let message = self.message(ledger, reopened_title.as_deref())?;
+            self.enqueue(ledger, keys, message, deadline)?;
         } else {
             // Queue presence is diagnostic only. An empty queue cannot prove
             // non-delivery because Codex consumes the row as the turn starts.
@@ -643,10 +787,50 @@ impl Broker {
         }
     }
 
+    fn enqueue(
+        &self,
+        ledger: &mut Ledger,
+        keys: Vec<String>,
+        message: String,
+        deadline: Instant,
+    ) -> Result<()> {
+        if Instant::now() >= deadline {
+            return Err(unfinished(
+                &ledger.record,
+                "execution budget exhausted before dispatch",
+            ));
+        }
+        ledger.record.lock_keys = keys;
+        ledger.record.phase = JobPhase::Queued;
+        ledger.record.dispatch_intent_recorded_at = Some(Utc::now());
+        ledger.record.last_error = None;
+        ledger.dispatch_message = Some(message);
+        self.persist(ledger)?;
+        if let Err(error) = dispatch::queue(
+            &ledger.codex,
+            &ledger.record.thread_id,
+            ledger.dispatch_message.as_deref().expect("intent saved"),
+            deadline,
+        ) {
+            ledger.record.last_error = Some(sanitize(&error.to_string()));
+            ledger.process_not_started = matches!(error, dispatch::QueueError::NotStarted { .. });
+            if ledger.process_not_started {
+                ledger.record.phase = JobPhase::Failed;
+            }
+            self.persist(ledger)?;
+            if ledger.process_not_started {
+                return Err(unfinished(&ledger.record, &error.to_string()));
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_child(&self, ledger: &mut Ledger, deadline: Instant) -> Result<()> {
         let Plan::Task {
             spec,
             spawn_job_id: Some(spawn_id),
+            title,
+            ..
         } = &ledger.plan
         else {
             return Err(invalid("missing spawn plan for new thread"));
@@ -654,7 +838,12 @@ impl Broker {
         let spawn_id = spawn_id.clone();
         let request = SpawnRequest {
             cwd: spec.target_cwd.clone(),
-            title: None,
+            title: Some(derive_thread_title(
+                title.as_deref(),
+                spec.target_cwd.as_deref(),
+                Some(&spec.goal),
+                &spawn_id,
+            )),
             model: None,
             thinking: None,
             allow_projectless: spec.allow_projectless,
@@ -717,7 +906,7 @@ impl Broker {
             }
             if let Some(turn) = &terminal {
                 if let Some(result) = result.as_ref() {
-                    return self.complete_task(ledger, &archive, result);
+                    return self.complete_task(ledger, observer, &archive, result);
                 }
                 if grace.is_some_and(|until| Instant::now() >= until) {
                     let diagnostic =
@@ -756,7 +945,7 @@ impl Broker {
                         failed_artifacts: Vec::new(),
                         next_action_hint: None,
                     };
-                    return self.complete_task(ledger, &archive, &result);
+                    return self.complete_task(ledger, observer, &archive, &result);
                 }
             }
             if Instant::now() >= deadline {
@@ -777,6 +966,7 @@ impl Broker {
     fn complete_task(
         &self,
         ledger: &mut Ledger,
+        observer: &mut Observer,
         archive: &Path,
         result: &TaskResult,
     ) -> Result<()> {
@@ -786,18 +976,112 @@ impl Broker {
             &ledger.record.thread_id,
         )?;
         write_json(archive, result)?;
-        {
-            let _catalog = self.catalog_lock()?;
-            let mut registry = registry::read(&self.paths.home)?;
-            if let Some(entry) = registry.get_mut(&ledger.record.thread_id) {
-                entry.last_used_at = Utc::now();
-                registry::write(&self.paths.home, &registry)?;
+        let close = matches!(
+            ledger.plan,
+            Plan::Task {
+                close_on_complete: true,
+                ..
             }
-        }
+        ) && result.status != ResultStatus::BlockedNeedsUser;
+        let thread_id = &ledger.record.thread_id;
+        let info = if close && !registry::read(&self.paths.home)?.contains_key(thread_id) {
+            // An unregistered Desktop worker was verified before dispatch.
+            observer
+                .thread(thread_id)?
+                .filter(|info| info.source == "vscode")
+        } else {
+            None
+        };
+        self.update_thread(thread_id, info, close, None)?;
         ledger.record.archived_result_path = Some(archive.to_owned());
         ledger.record.last_error = None;
         ledger.record.phase = JobPhase::Completed;
         self.persist(ledger)
+    }
+
+    fn update_thread(
+        &self,
+        thread_id: &str,
+        info: Option<ThreadInfo>,
+        finished: bool,
+        summary: Option<String>,
+    ) -> Result<()> {
+        let _catalog = self.catalog_lock()?;
+        let mut threads = registry::read(&self.paths.home)?;
+        let now = Utc::now();
+        if let Some(info) = info {
+            threads
+                .entry(info.id.clone())
+                .or_insert_with(|| ThreadEntry {
+                    thread_id: info.id,
+                    cwd: info.cwd,
+                    title: info.title,
+                    project_id: None,
+                    projectless_codex_home: None,
+                    created_at: now,
+                    last_used_at: now,
+                    label: None,
+                    finished_at: None,
+                    finish_summary: None,
+                });
+        }
+        if let Some(entry) = threads.get_mut(thread_id) {
+            entry.last_used_at = now;
+            if finished {
+                entry.finished_at.get_or_insert(now);
+                entry.title = archivable_thread_title(
+                    Some(entry.title.as_str()),
+                    Some(entry.cwd.as_str()),
+                    None,
+                    &entry.thread_id,
+                );
+                if summary.is_some() {
+                    entry.finish_summary = summary;
+                }
+            } else {
+                entry.finished_at = None;
+                entry.finish_summary = None;
+                if has_archivable_prefix(&entry.title) {
+                    entry.title = strip_archivable_prefix(
+                        Some(entry.title.as_str()),
+                        Some(entry.cwd.as_str()),
+                        &entry.thread_id,
+                    );
+                }
+            }
+            registry::write(&self.paths.home, &threads)?;
+        }
+        Ok(())
+    }
+
+    fn reopen_thread_if_finished(
+        &self,
+        thread_id: &str,
+        info: &ThreadInfo,
+    ) -> Result<Option<String>> {
+        let _catalog = self.catalog_lock()?;
+        let mut threads = registry::read(&self.paths.home)?;
+        let entry_retired = threads.get(thread_id).is_some_and(|entry| {
+            entry.finished_at.is_some() || has_archivable_prefix(&entry.title)
+        });
+        let info_archivable = has_archivable_prefix(&info.title);
+        if !entry_retired && !info_archivable {
+            return Ok(None);
+        }
+        let current_title = threads
+            .get(thread_id)
+            .map(|entry| entry.title.as_str())
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| (!info.title.trim().is_empty()).then_some(info.title.as_str()));
+        let restored = strip_archivable_prefix(current_title, Some(info.cwd.as_str()), thread_id);
+        if let Some(entry) = threads.get_mut(thread_id) {
+            entry.finished_at = None;
+            entry.finish_summary = None;
+            entry.title = restored.clone();
+            entry.last_used_at = Utc::now();
+            registry::write(&self.paths.home, &threads)?;
+        }
+        Ok(Some(restored))
     }
 
     fn finish_spawn(
@@ -927,7 +1211,7 @@ impl Broker {
         let entry = ThreadEntry {
             thread_id: info.id,
             cwd: info.cwd,
-            title: info.title,
+            title: request.title.clone().unwrap_or(info.title),
             project_id: project_id.clone(),
             projectless_codex_home: project_id
                 .is_none()
@@ -937,6 +1221,10 @@ impl Broker {
                 .map_or_else(Utc::now, |entry| entry.created_at),
             last_used_at: Utc::now(),
             label: threads.get(child).and_then(|entry| entry.label.clone()),
+            finished_at: threads.get(child).and_then(|entry| entry.finished_at),
+            finish_summary: threads
+                .get(child)
+                .and_then(|entry| entry.finish_summary.clone()),
         };
         if let Some(project_id) = project_id {
             let mut config: Config = read_json(&self.paths.config())?;
@@ -1091,23 +1379,80 @@ impl Broker {
         Ok(())
     }
 
-    fn message(&self, ledger: &mut Ledger) -> Result<String> {
+    fn message(&self, ledger: &mut Ledger, reopened_title: Option<&str>) -> Result<String> {
         let marker = marker(&ledger.record.job_id, &ledger.record.attempt_id);
+        if let Plan::Spawn { request } = &mut ledger.plan {
+            // A pending spawn persisted before titles became mandatory may lack one.
+            request.title = Some(derive_thread_title(
+                request.title.as_deref(),
+                request.cwd.as_deref(),
+                None,
+                &ledger.record.job_id,
+            ));
+        }
         match &ledger.plan {
-            Plan::Task { spec, .. } => {
+            Plan::Task {
+                spec,
+                title,
+                close_on_complete,
+                ..
+            } => {
                 let exchange = &ledger.record.exchange_dir;
                 let schema_path = exchange.join(RESULT_SCHEMA_FILE);
                 // Jobs submitted by an older broker can still be awaiting their first dispatch.
                 if !schema_path.try_exists()? {
                     write_json(&schema_path, &TaskResult::json_schema())?;
                 }
+                let job_id = &ledger.record.job_id;
+                let reopen_instruction = match reopened_title {
+                    Some(restored) => format!(
+                        "First, restore this reopened thread's sidebar title by calling mcp__codex_app__set_thread_title \
+                         with source=\"codex\", threadId={}, title={} (skip silently if unavailable). ",
+                        serde_json::to_string(&ledger.record.thread_id)?,
+                        serde_json::to_string(restored)?,
+                    ),
+                    None => String::new(),
+                };
+                let completion_instruction = if *close_on_complete {
+                    let current_title = title.clone().or_else(|| {
+                        registry::read(&self.paths.home)
+                            .ok()
+                            .and_then(|threads| {
+                                Some(threads.get(&ledger.record.thread_id)?.title.clone())
+                            })
+                            .filter(|value| !value.trim().is_empty())
+                    });
+                    let archivable = archivable_thread_title(
+                        current_title.as_deref(),
+                        spec.target_cwd.as_deref(),
+                        Some(spec.goal.as_str()),
+                        &ledger.record.thread_id,
+                    );
+                    format!(
+                        "After publishing result.json and finishing cleanup: if the status is NOT \"blocked_needs_user\", \
+                         call mcp__codex_app__set_thread_title with source=\"codex\", threadId={}, title={} (skip silently if unavailable) \
+                         and end your final assistant reply with:\n\
+                         ✅ [codex-delegate] Job {job_id} finished (<status>). Safe to archive.\n\
+                         If the status IS \"blocked_needs_user\", do not rename the thread and end with:\n\
+                         [codex-delegate] Job {job_id} finished (blocked_needs_user). Thread kept open for follow-ups.",
+                        serde_json::to_string(&ledger.record.thread_id)?,
+                        serde_json::to_string(&archivable)?,
+                    )
+                } else {
+                    format!(
+                        "After publishing result.json and finishing cleanup, end your final assistant reply with the following line, \
+                         replacing <status> with the exact status written in result.json:\n\
+                         [codex-delegate] Job {job_id} finished (<status>). Thread kept open for follow-ups."
+                    )
+                };
                 Ok(format!(
-                    "{marker}\nRead the TaskSpec v1 at {} and perform the task. Follow the TaskResult v1 JSON Schema and example at {}. \
+                    "{marker}\n{reopen_instruction}Read the TaskSpec v1 at {} and perform the task. Follow the TaskResult v1 JSON Schema and example at {}. \
                      Required fields: {}. Set schema_version to \"{SCHEMA_VERSION_V1}\", copy job_id and attempt_id from the spec, and use thread_id {}. \
                      Permitted status values: {}. Provide a nonblank summary. \
                      If included, checks is an array of objects with id, passed (boolean), and evidence. \
                      Use paths relative to the spec's artifacts_dir in failed_artifacts and put requested artifacts in that directory. \
-                     Write the JSON to {} and atomically rename it to {} in the same directory.",
+                     Write the JSON to {} and atomically rename it to {} in the same directory. \
+                     {completion_instruction}",
                     serde_json::to_string(&exchange.join("spec.json"))?,
                     serde_json::to_string(&schema_path)?,
                     serde_json::to_string(&TaskResult::REQUIRED_FIELDS)?,
@@ -1133,8 +1478,9 @@ impl Broker {
                         .project_cache
                         .insert(cwd.clone(), project.clone());
                 }
+                let title = request.title.as_deref().expect("spawn title resolved");
                 let bootstrap_prompt = format!(
-                    "{marker}\nReply Ready. The broker will send the task in a separate turn."
+                    "{marker}\nWorker session: {title}\nReply with ONLY: Ready. The broker will send the task in a separate turn."
                 );
                 let input = serde_json::json!({
                     "schema_version": SCHEMA_VERSION_V1,
@@ -1151,7 +1497,7 @@ impl Broker {
                      Call mcp__codex_app__create_thread with target {{type:\"project\",projectId,environment:{{type:\"local\"}}}} \
                      for that project. Only choose a projectless target when allow_projectless is true and there \
                      is no exact local project. If projectless is forbidden and there is no match, create no thread. \
-                     Use bootstrap_prompt verbatim as the entire initial user prompt, and apply title, model and \
+                     Use bootstrap_prompt verbatim as the entire initial user prompt. Apply title, and apply model and \
                      thinking when specified. Write one SpawnReceipt v1 with schema_version, job_id, attempt_id, \
                      created, child_thread_id, project_id, resolved_cwd and error. Use a project_id only for a project \
                      target and report the actual resolved cwd if known. For failures set created=false and include \
@@ -1159,6 +1505,7 @@ impl Broker {
                     serde_json::to_string(&input)?
                 ))
             }
+            Plan::Finish => unreachable!("finish has its own notice prompt"),
         }
     }
 
@@ -1357,6 +1704,118 @@ fn new_id() -> String {
     Uuid::now_v7().to_string()
 }
 
+fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn first_sentence(line: &str) -> &str {
+    for (offset, ch) in line.char_indices() {
+        let end = offset + ch.len_utf8();
+        if matches!(ch, '。' | '！' | '？')
+            || (matches!(ch, '.' | '!' | '?')
+                && line[end..].chars().next().is_none_or(char::is_whitespace))
+        {
+            return &line[..end];
+        }
+    }
+    line
+}
+
+pub fn derive_thread_title(
+    explicit_title: Option<&str>,
+    cwd: Option<&str>,
+    goal: Option<&str>,
+    fallback_id: &str,
+) -> String {
+    let explicit = explicit_title
+        .map(collapse_whitespace)
+        .filter(|title| !title.is_empty());
+    let repo = cwd
+        .and_then(|cwd| Path::new(cwd).file_name()?.to_str())
+        .map(collapse_whitespace)
+        .filter(|repo| !repo.is_empty());
+    let goal_summary = goal.and_then(|goal| {
+        goal.trim()
+            .split(['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}'])
+            .next()
+            .filter(|line| !line.is_empty())
+            .map(|line| collapse_whitespace(first_sentence(line)))
+    });
+    let title = explicit.unwrap_or_else(|| match (repo, goal_summary) {
+        (Some(repo), Some(goal)) => format!("{repo}: {goal}"),
+        (None, Some(goal)) => goal,
+        (Some(repo), None) => format!("Delegate: {repo}"),
+        (None, None) => {
+            let prefix: String = fallback_id.chars().take(8).collect();
+            format!("Delegate: worker-{prefix}")
+        }
+    });
+    truncate_title(title)
+}
+
+fn has_archivable_prefix(title: &str) -> bool {
+    let collapsed = collapse_whitespace(title);
+    collapsed.starts_with("✅ [Archivable] ") || collapsed.starts_with("[Archivable] ")
+}
+
+fn strip_archivable_prefix(
+    current_title: Option<&str>,
+    cwd: Option<&str>,
+    fallback_id: &str,
+) -> String {
+    let cleaned = current_title.map(|value| {
+        let collapsed = collapse_whitespace(value);
+        collapsed
+            .strip_prefix("✅ [Archivable] ")
+            .or_else(|| collapsed.strip_prefix("[Archivable] "))
+            .unwrap_or(&collapsed)
+            .trim()
+            .to_string()
+    });
+    derive_thread_title(
+        cleaned.as_deref().filter(|value| !value.is_empty()),
+        cwd,
+        None,
+        fallback_id,
+    )
+}
+
+pub fn archivable_thread_title(
+    current_title: Option<&str>,
+    cwd: Option<&str>,
+    goal: Option<&str>,
+    fallback_id: &str,
+) -> String {
+    let cleaned = current_title.map(|value| {
+        let collapsed = collapse_whitespace(value);
+        collapsed
+            .strip_prefix("✅ [Archivable] ")
+            .or_else(|| collapsed.strip_prefix("[Archivable] "))
+            .unwrap_or(&collapsed)
+            .trim()
+            .to_string()
+    });
+    let base = derive_thread_title(
+        cleaned.as_deref().filter(|value| !value.is_empty()),
+        cwd,
+        goal,
+        fallback_id,
+    );
+    truncate_title(format!("✅ [Archivable] {base}"))
+}
+
+fn truncate_title(title: String) -> String {
+    if let Some((end, _)) = title.char_indices().nth(72) {
+        let (ellipsis_at, _) = title[..end]
+            .char_indices()
+            .next_back()
+            .expect("72 characters");
+        format!("{}…", title[..ellipsis_at].trim_end())
+    } else {
+        title
+    }
+}
+
 fn safe_id(id: &str) -> Result<()> {
     if id.is_empty()
         || id.len() > 128
@@ -1395,4 +1854,100 @@ fn deadline(seconds: u64) -> Result<Instant> {
 
 fn pause(deadline: Instant) {
     thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{archivable_thread_title, derive_thread_title};
+
+    #[test]
+    fn archivable_title_prefixes_idempotently_and_respects_char_limit() {
+        assert_eq!(
+            archivable_thread_title(
+                Some("RoomTwin: verify login"),
+                Some("/src/RoomTwin"),
+                None,
+                "1234"
+            ),
+            "✅ [Archivable] RoomTwin: verify login"
+        );
+        assert_eq!(
+            archivable_thread_title(
+                Some("✅ [Archivable] RoomTwin: verify login"),
+                Some("/src/RoomTwin"),
+                None,
+                "1234"
+            ),
+            "✅ [Archivable] RoomTwin: verify login"
+        );
+        let long = archivable_thread_title(Some(&"界".repeat(80)), None, None, "1234");
+        assert!(long.starts_with("✅ [Archivable] "));
+        assert_eq!(long.chars().count(), 72);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn explicit_title_overrides_repo_and_goal_and_collapses_whitespace() {
+        assert_eq!(
+            derive_thread_title(
+                Some("  Check\t界面\u{3000} now\n "),
+                Some("/src/app"),
+                Some("A goal"),
+                "1234"
+            ),
+            "Check 界面 now"
+        );
+    }
+
+    #[test]
+    fn goal_uses_first_line_and_sentence_with_optional_repo() {
+        assert_eq!(
+            derive_thread_title(
+                Some(" \t"),
+                Some("/src/my  app/"),
+                Some("\n Verify\u{00a0}video. Check sound.\nMore"),
+                "1234"
+            ),
+            "my app: Verify video."
+        );
+        assert_eq!(
+            derive_thread_title(None, None, Some("检查画面。检查声音\n更多"), "1234"),
+            "检查画面。"
+        );
+        assert_eq!(
+            derive_thread_title(None, Some("/"), Some("Check video\r\nCheck sound"), "1234"),
+            "Check video"
+        );
+    }
+
+    #[test]
+    fn long_multibyte_titles_are_truncated_at_character_boundaries() {
+        let long = "界".repeat(90);
+        assert_eq!(
+            derive_thread_title(Some(&long), None, None, "1234"),
+            format!("{}…", "界".repeat(71))
+        );
+        let title = derive_thread_title(None, Some("/app"), Some(&long), "1234");
+        assert_eq!(title.chars().count(), 72);
+        assert!(title.starts_with("app: 界"));
+        assert!(title.ends_with('…'));
+        let exact = "界".repeat(72);
+        assert_eq!(derive_thread_title(Some(&exact), None, None, "1234"), exact);
+    }
+
+    #[test]
+    fn falls_back_to_repo_then_worker_id() {
+        assert_eq!(
+            derive_thread_title(None, Some("/src/app"), Some(" "), "0123456789"),
+            "Delegate: app"
+        );
+        assert_eq!(
+            derive_thread_title(None, Some("/"), None, "0123456789"),
+            "Delegate: worker-01234567"
+        );
+        assert_eq!(
+            derive_thread_title(None, None, None, "甲乙丙丁戊己庚辛壬"),
+            "Delegate: worker-甲乙丙丁戊己庚辛"
+        );
+    }
 }

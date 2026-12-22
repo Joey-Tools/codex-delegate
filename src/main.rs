@@ -47,15 +47,29 @@ fn execute(cli: Cli) -> Result<(), BrokerError> {
             allow_projectless,
         })?),
         Command::Thread {
-            action: ThreadCommand::List { cwd },
-        } => emit(&broker.list(cwd.as_deref())?),
+            action:
+                ThreadCommand::List {
+                    cwd,
+                    include_finished,
+                },
+        } => emit(&broker.list_with_finished(cwd.as_deref(), include_finished)?),
+        Command::Thread {
+            action:
+                ThreadCommand::Finish {
+                    thread,
+                    summary,
+                    no_wait,
+                    timeout_sec,
+                },
+        } => emit(&broker.finish_thread(thread, summary, no_wait, timeout_sec)?),
         Command::Start {
             thread,
             spec,
             idempotency_key,
             lock_key,
+            close,
         } => {
-            let job = broker.submit(thread, &spec, idempotency_key, lock_key)?;
+            let job = broker.submit_with_close(thread, &spec, idempotency_key, lock_key, close)?;
             broker.ensure_runner(&job)?;
             emit(&job)
         }
@@ -65,13 +79,14 @@ fn execute(cli: Cli) -> Result<(), BrokerError> {
             idempotency_key,
             lock_key,
             timeout_sec,
+            close,
         } => {
             if timeout_sec == 0 {
                 return Err(BrokerError::Invalid(
                     "timeout_sec must be greater than zero".into(),
                 ));
             }
-            let job = broker.submit(thread, &spec, idempotency_key, lock_key)?;
+            let job = broker.submit_with_close(thread, &spec, idempotency_key, lock_key, close)?;
             broker.ensure_runner(&job)?;
             emit(&broker.wait(&job, timeout_sec)?)
         }

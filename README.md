@@ -31,7 +31,7 @@ Keep Codex Desktop running and create a native thread to serve as the Hub. Copy 
 
 ```sh
 codex-delegate init --hub-thread "$hub_thread_id"
-codex-delegate thread create --cwd "$PWD" --title "Verification worker"
+codex-delegate thread create --cwd "$PWD"
 codex-delegate thread list --cwd "$PWD"
 ```
 
@@ -58,7 +58,17 @@ codex-delegate wait --job-id "$job_id" --timeout-sec 150
 
 A repeated idempotency key returns the original job for the same target and normalized task fields. Full v1 `TaskSpec` input is supported. The broker derives its artifact and result paths from the private exchange directory.
 
-Use `--thread new` with `target_cwd` in the input to spawn and verify a worker before dispatching. Projectless creation requires explicit `allow_projectless: true` in the input or `thread create --allow-projectless`.
+Use `--thread new` with `target_cwd` in the input to spawn and verify a worker before dispatching. Its title comes from the request's optional `title`, or from the goal and project directory. Standalone `thread create` defaults to `Delegate: <repo>` and accepts `--title`. Projectless creation requires explicit `allow_projectless: true` in the input or `thread create --allow-projectless`.
+
+For a one-shot job, pass `--close` to `run` or `start`. The worker ends its final reply with a job status and `Safe to archive.` in the same turn. The broker marks the thread finished once the correlated turn ends and the result is `pass`, `fail`, `incomplete`, `error`, or `timeout`. A `blocked_needs_user` result keeps the thread available for follow-ups.
+
+```sh
+codex-delegate run --thread new --spec request.json --close
+codex-delegate thread finish --thread "$worker_thread_id" --summary "Dashboard and sign-in checked"
+codex-delegate thread list --include-finished
+```
+
+Use `thread finish` after the last round on a reusable worker. It marks the worker finished and posts a tool-free archive notice. It waits up to 60 seconds by default for the notice turn to end. Use `--timeout-sec` to set the budget or `--no-wait` to return as soon as the notice is queued. Finished workers are hidden from the default list. Archiving itself is a manual action in Codex Desktop.
 
 The broker uses `~/.codex-delegate` for its ledger and `/tmp/codex-delegate-<uid>` for exchange files. Set `CODEX_DELEGATE_HOME` and `CODEX_DELEGATE_EXCHANGE_DIR` to override those directories. `CODEX_HOME` selects the Codex database directory, and `--codex-bin` selects the queue executable.
 
@@ -91,7 +101,7 @@ Call `delegate_start` with `thread` and an inline `request` or `spec`. Save the 
 
 `delegate_wait` defaults to 180 seconds and `delegate_run` to 600 seconds. Both accept up to 900 seconds and return `status: "running"` with the job ID and phase when the wait budget expires. You can wait again on that ID. A cancelled wait or a disconnected MCP client leaves the Desktop job available through `delegate_status` or the CLI. Tool replies provide the same compact JSON in `structuredContent` and `content[0].text`.
 
-Use `delegate_threads` to find workers in the current project or create a new worker via the Hub. Set a common `lock_key` for jobs that share a window or app. Use separate worker threads for independent windows.
+Use `delegate_threads` to find workers in the current project or create a new worker via the Hub. For one-shot jobs, set `close_on_complete: true` on `delegate_run` or `delegate_start`. After the last round on a reusable worker, call `delegate_threads` with `action: "finish"`, the worker's `thread` ID, and an optional `summary`. It also accepts `no_wait` and `timeout_sec`; cancelling a wait leaves an already queued notice in place. To see finished workers, set `include_finished: true` with `action: "list"`. Set a common `lock_key` for jobs that share a window or app. Use separate worker threads for independent windows.
 
 ## Reverse Bridge
 

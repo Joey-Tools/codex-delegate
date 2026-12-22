@@ -18,6 +18,7 @@ const STATUS_WORKERS: usize = 2;
 const MAX_WAIT_SECONDS: u64 = 900;
 const WAIT_DEFAULT: u64 = 180;
 const RUN_DEFAULT: u64 = 600;
+const FINISH_DEFAULT: u64 = 60;
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 struct Pending {
@@ -291,6 +292,8 @@ struct SubmitArgs {
     request: Value,
     idempotency_key: Option<String>,
     lock_key: Option<String>,
+    #[serde(default)]
+    close_on_complete: bool,
 }
 
 #[derive(Deserialize)]
@@ -311,6 +314,8 @@ struct StatusArgs {
 enum ThreadsArgs {
     List {
         cwd: Option<PathBuf>,
+        #[serde(default)]
+        include_finished: bool,
     },
     Create {
         cwd: String,
@@ -319,6 +324,13 @@ enum ThreadsArgs {
         thinking: Option<String>,
         #[serde(default)]
         allow_projectless: bool,
+    },
+    Finish {
+        thread: String,
+        summary: Option<String>,
+        #[serde(default)]
+        no_wait: bool,
+        timeout_sec: Option<u64>,
     },
 }
 
@@ -349,6 +361,7 @@ fn call_tool(
                 request.request,
                 request.idempotency_key,
                 request.lock_key,
+                request.close_on_complete,
             )?;
             broker.ensure_runner(&job)?;
             if let Some(seconds) = timeout {
@@ -376,7 +389,12 @@ fn call_tool(
             serde_json::to_value(broker.status(&args.job_id)?)?
         }
         "delegate_threads" => match parse_args(args)? {
-            ThreadsArgs::List { cwd } => json!({"threads": broker.list(cwd.as_deref())?}),
+            ThreadsArgs::List {
+                cwd,
+                include_finished,
+            } => {
+                json!({"threads": broker.list_with_finished(cwd.as_deref(), include_finished)?})
+            }
             ThreadsArgs::Create {
                 cwd,
                 title,
@@ -390,6 +408,16 @@ fn call_tool(
                 thinking,
                 allow_projectless,
             })?)?,
+            ThreadsArgs::Finish {
+                thread,
+                summary,
+                no_wait,
+                timeout_sec,
+            } => {
+                let seconds = wait_seconds(timeout_sec, FINISH_DEFAULT)?;
+                return broker
+                    .finish_thread_with_cancel(thread, summary, no_wait, seconds, cancelled);
+            }
         },
         _ => return Err(BrokerError::Invalid(format!("Unknown tool {name:?}"))),
     };
@@ -442,10 +470,12 @@ fn tools_list() -> Value {
             "thread": {"type": "string", "description": "Native thread ID or 'new' to spawn via Hub."},
             "idempotency_key": {"type": "string", "description": "Reuse for retries of the same job."},
             "lock_key": {"type": "string", "description": "Shared window or app resource key."},
+            "close_on_complete": {"type": "boolean", "default": false,
+                "description": "Show an archive notice in the worker reply and retire the worker after a terminal result that needs no user input."},
             "request": {
                 "type": "object", "required": ["goal"], "additionalProperties": false,
                 "properties": {
-                    "goal": string, "mode": {"enum": ["computer_use", "browser", "hybrid"]},
+                    "goal": string, "title": string, "mode": {"enum": ["computer_use", "browser", "hybrid"]},
                     "target_cwd": string, "allow_projectless": {"type": "boolean"},
                     "target_url": string, "target_app": string, "steps": strings,
                     "assertions": strings, "lock_key": string,
@@ -480,16 +510,24 @@ fn tools_list() -> Value {
                 "properties": {"job_id": job_id}}
         },
         {
-            "name": "delegate_threads", "description": "List registered workers by cwd or create a native worker via Hub.",
+            "name": "delegate_threads", "description": "List registered workers, create a worker via Hub, or finish a worker with an archive notice.",
             "inputSchema": {
                 "type": "object", "required": ["action"], "additionalProperties": false,
                 "properties": {
-                    "action": {"enum": ["list", "create"]}, "cwd": string, "title": string,
-                    "model": string, "thinking": string, "allow_projectless": {"type": "boolean"}
+                    "action": {"enum": ["list", "create", "finish"]}, "cwd": string, "title": string,
+                    "model": string, "thinking": string, "allow_projectless": {"type": "boolean"},
+                    "thread": string, "summary": string, "no_wait": {"type": "boolean", "default": false},
+                    "include_finished": {"type": "boolean", "default": false},
+                    "timeout_sec": timeout(FINISH_DEFAULT)
                 },
-                "if": {"properties": {"action": {"const": "create"}}},
-                "then": {"required": ["cwd"]},
-                "else": {"properties": {"title": false, "model": false, "thinking": false, "allow_projectless": false}}
+                "oneOf": [
+                    {"properties": {"action": {"const": "list"}, "cwd": true, "include_finished": true},
+                        "additionalProperties": false},
+                    {"properties": {"action": {"const": "create"}, "cwd": true, "title": true, "model": true,
+                        "thinking": true, "allow_projectless": true}, "required": ["cwd"], "additionalProperties": false},
+                    {"properties": {"action": {"const": "finish"}, "thread": true, "summary": true, "no_wait": true,
+                        "timeout_sec": true}, "required": ["thread"], "additionalProperties": false}
+                ]
             }
         }
     ]})

@@ -19,6 +19,10 @@ pub struct ThreadEntry {
     pub created_at: DateTime<Utc>,
     pub last_used_at: DateTime<Utc>,
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_summary: Option<String>,
 }
 
 pub(crate) type Registry = BTreeMap<String, ThreadEntry>;

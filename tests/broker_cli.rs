@@ -7,6 +7,7 @@ use fixture::Fixture;
 
 use std::fs;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -115,6 +116,25 @@ fn run_materializes_request_and_reuses_same_normalized_idempotency_key() {
     let error: Value = serde_json::from_slice(&conflict.stderr).unwrap();
     assert_eq!(error["error"], "idempotency_conflict");
     assert_eq!(f.dispatches().lines().count(), 1);
+
+    let input = f.spec(json!({"goal":"verify the page", "lock_key":"tab/1"}));
+    let conflict = f
+        .command(&[
+            "start",
+            "--thread",
+            "worker",
+            "--spec",
+            input.to_str().unwrap(),
+            "--idempotency-key",
+            "request",
+            "--close",
+        ])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    let error: Value = serde_json::from_slice(&conflict.stderr).unwrap();
+    assert_eq!(error["error"], "idempotency_conflict");
+    assert_eq!(f.dispatches().lines().count(), 1);
 }
 
 #[test]
@@ -194,6 +214,262 @@ fn worker_receives_the_result_schema_and_inline_contract() {
     assert!(message.contains(&path));
     assert!(message.contains(&format!("Required fields: {fields}.")));
     assert!(message.contains(&format!("Permitted status values: {statuses}.")));
+    assert!(message.ends_with(&format!(
+        "[codex-delegate] Job {job} finished (<status>). Thread kept open for follow-ups."
+    )));
+}
+
+#[test]
+fn create_sends_and_persists_a_default_title_even_if_desktop_reports_ready() {
+    let f = Fixture::new();
+    let cwd = f.path("default-title");
+    fs::create_dir(&cwd).unwrap();
+    let created = f.ok(&["thread", "create", "--cwd", cwd.to_str().unwrap()]);
+    let tid = created["thread_id"].as_str().unwrap();
+    let spawn_id = tid.strip_prefix("child-").unwrap();
+    let ledger = f.ledger(spawn_id);
+    let prompt = ledger["dispatch_message"].as_str().unwrap();
+    let input: Value = serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+    assert_eq!(input["request"]["title"], "Delegate: default-title");
+    assert!(
+        input["bootstrap_prompt"]
+            .as_str()
+            .unwrap()
+            .contains("\nWorker session: Delegate: default-title\nReply with ONLY: Ready.")
+    );
+    assert_eq!(created["title"], "Delegate: default-title");
+    assert_eq!(f.registry()[tid]["title"], "Delegate: default-title");
+}
+
+#[test]
+fn run_new_derives_or_applies_the_title_and_close_retires_the_worker() {
+    let f = Fixture::new();
+    let cwd = f.path("archive-project");
+    fs::create_dir(&cwd).unwrap();
+    for (title, expected) in [
+        (None, "archive-project: Check playback."),
+        (Some("  Verify\tvideo "), "Verify video"),
+    ] {
+        let mut request =
+            json!({"goal":"Check playback. Watch for dropped frames.", "target_cwd":cwd});
+        if let Some(title) = title {
+            request["title"] = json!(title);
+        }
+        let result = f.submit("run", "new", request, &["--close", "--timeout-sec", "5"]);
+        let tid = result["thread_id"].as_str().unwrap();
+        let job = result["job_id"].as_str().unwrap();
+        let ledger = f.ledger(job);
+        let spawn = f.ledger(ledger["plan"]["spawn_job_id"].as_str().unwrap());
+        assert_eq!(spawn["plan"]["request"]["title"], expected);
+        assert_eq!(result["status"], "pass");
+        assert_eq!(
+            f.registry()[tid]["title"],
+            format!("✅ [Archivable] {expected}")
+        );
+        assert!(f.registry()[tid]["finished_at"].is_string());
+        let dispatch = ledger["dispatch_message"].as_str().unwrap();
+        assert!(dispatch.contains("mcp__codex_app__set_thread_title"));
+        assert!(dispatch.contains(&format!(
+            "✅ [codex-delegate] Job {job} finished (<status>). Safe to archive."
+        )));
+        assert!(dispatch.contains("blocked_needs_user"));
+    }
+    assert_eq!(f.ok(&["thread", "list"]), json!([]));
+    assert_eq!(
+        f.ok(&["thread", "list", "--include-finished"])
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(f.dispatches().lines().count(), 4);
+}
+
+#[test]
+fn close_retires_only_terminal_results_that_need_no_user_input() {
+    let f = Fixture::new();
+    for (goal, status) in [
+        ("blocked_needs_user", "blocked_needs_user"),
+        ("fail", "fail"),
+        ("missing", "incomplete"),
+        ("invalid", "error"),
+        ("timeout", "timeout"),
+    ] {
+        let worker = f.ok(&[
+            "thread",
+            "create",
+            "--cwd",
+            f.path("project").to_str().unwrap(),
+        ]);
+        let tid = worker["thread_id"].as_str().unwrap();
+        let result = f.submit(
+            "run",
+            tid,
+            json!({"goal":goal}),
+            &["--close", "--timeout-sec", "5"],
+        );
+        assert_eq!(result["status"], status);
+        assert_eq!(
+            f.registry()[tid]["finished_at"].is_string(),
+            status != "blocked_needs_user"
+        );
+    }
+    assert_eq!(f.ok(&["thread", "list"]).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn thread_finish_rejects_hub_and_waits_for_the_exact_notice_under_lock() {
+    let f = Fixture::new();
+    let failed = f
+        .command(&["thread", "finish", "--thread", "hub"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr)
+            .contains("the configured Hub is reserved for thread creation")
+    );
+    assert!(f.dispatches().is_empty());
+
+    f.submit("run", "worker", json!({"goal":"verify the page"}), &[]);
+    let mut child = f
+        .command(&[
+            "thread",
+            "finish",
+            "--thread",
+            "worker",
+            "--summary",
+            "  Checked\n both views  ",
+            "--timeout-sec",
+            "5",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    eventually(|| {
+        f.active_turn("worker").is_some() && f.registry()["worker"]["finished_at"].is_string()
+    });
+    let turn = f.active_turn("worker").unwrap();
+    let ledger = f.ledger(turn.strip_prefix("turn-").unwrap());
+    let prompt = ledger["dispatch_message"].as_str().unwrap();
+    assert!(prompt.contains("mcp__codex_app__set_thread_title"));
+    assert!(prompt.contains("✅ [Archivable]"));
+    assert!(prompt.contains("Do not run any other tools. Reply with ONLY"));
+    assert!(prompt.ends_with(
+        "✅ [codex-delegate] All delegated tasks completed (Checked both views). Safe to archive."
+    ));
+    assert_eq!(
+        f.registry()["worker"]["finish_summary"],
+        "Checked both views"
+    );
+    assert_eq!(f.ok(&["thread", "list"]), json!([]));
+    assert_eq!(
+        f.ok(&["thread", "list", "--include-finished"])[0]["thread_id"],
+        "worker"
+    );
+    assert!(child.try_wait().unwrap().is_none());
+    assert!(
+        Locks::try_acquire(&f.path("broker/locks"), &["thread-worker".into()], "probe")
+            .unwrap()
+            .is_none()
+    );
+    f.finish_turn("worker");
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let finish: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        finish,
+        json!({
+            "thread_id": "worker",
+            "finished": true,
+            "notice_turn_id": turn,
+            "notice_status": "completed",
+            "archivable_title": "✅ [Archivable] worker",
+            "safe_to_archive": true
+        })
+    );
+    assert_eq!(f.dispatches().lines().count(), 2);
+}
+
+#[test]
+fn finish_timeout_preserves_the_notice_and_blocks_another_dispatch_until_it_ends() {
+    let f = Fixture::new();
+    let args = [
+        "thread",
+        "finish",
+        "--thread",
+        "worker",
+        "--timeout-sec",
+        "3",
+    ];
+    let output = f.command(&args).output().unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("archive notice did not reach a verified terminal state"),
+        "{error}"
+    );
+    assert!(f.registry()["worker"]["finished_at"].is_string());
+    assert!(f.active_turn("worker").is_some());
+    assert!(
+        Locks::try_acquire(&f.path("broker/locks"), &["thread-worker".into()], "probe")
+            .unwrap()
+            .is_some()
+    );
+
+    let retry = f.command(&args).output().unwrap();
+    assert!(!retry.status.success());
+    let error = String::from_utf8_lossy(&retry.stderr);
+    assert!(error.contains("prior dispatch"), "{error}");
+    assert_eq!(f.dispatches().lines().count(), 1);
+    f.finish_turn("worker");
+}
+
+#[test]
+fn reusing_a_finished_worker_reopens_registry_and_clears_archivable_title() {
+    let f = Fixture::new();
+    let cwd = f.path("reopen-project");
+    fs::create_dir(&cwd).unwrap();
+    let first = f.submit(
+        "run",
+        "new",
+        json!({"goal":"Check initial view.", "target_cwd":cwd}),
+        &["--close", "--timeout-sec", "5"],
+    );
+    let tid = first["thread_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        f.registry()[&tid]["title"],
+        "✅ [Archivable] reopen-project: Check initial view."
+    );
+    assert!(f.registry()[&tid]["finished_at"].is_string());
+    assert_eq!(f.ok(&["thread", "list"]), json!([]));
+
+    let followup = f.submit(
+        "run",
+        &tid,
+        json!({"goal":"Re-check after fix.", "target_cwd":cwd}),
+        &["--timeout-sec", "5"],
+    );
+    let job = followup["job_id"].as_str().unwrap();
+    assert_eq!(followup["status"], "pass");
+    let dispatch = f.ledger(job)["dispatch_message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(dispatch.contains("mcp__codex_app__set_thread_title"));
+    assert!(dispatch.contains("reopen-project: Check initial view."));
+    assert_eq!(
+        f.registry()[&tid]["title"],
+        "reopen-project: Check initial view."
+    );
+    assert!(f.registry()[&tid]["finished_at"].is_null());
+    assert!(f.registry()[&tid]["finish_summary"].is_null());
+    assert_eq!(f.ok(&["thread", "list"])[0]["thread_id"], tid);
 }
 
 #[test]
