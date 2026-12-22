@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codex_delegate::schema::TaskResult;
+use codex_delegate::{lock::Locks, schema::TaskResult};
 use fixture::Fixture;
 use serde_json::{Value, json};
 
@@ -191,6 +191,18 @@ fn handshake_and_list_tools() {
             "delegate_threads"
         ]
     );
+    for tool in [&tools[0], &tools[2]] {
+        let schema = &tool["inputSchema"]["properties"];
+        assert_eq!(schema["close_on_complete"]["default"], false);
+        assert_eq!(schema["request"]["properties"]["title"]["type"], "string");
+    }
+    let threads = &tools[4]["inputSchema"]["properties"];
+    assert_eq!(
+        threads["action"]["enum"],
+        json!(["list", "create", "finish"])
+    );
+    assert_eq!(threads["include_finished"]["default"], false);
+    assert_eq!(threads["timeout_sec"]["default"], 60);
     client.shutdown();
 }
 
@@ -352,6 +364,133 @@ fn run_timeout_returns_a_handle_and_hub_creation_registers_a_thread() {
     fixture.finish_turn(thread);
     client.tool(4, "delegate_wait", json!({"job_id": running["job_id"]}));
     assert_eq!(success(&client.receive(TEST_TIMEOUT), 4)["status"], "pass");
+    client.shutdown();
+}
+
+#[test]
+fn run_and_start_accept_close_on_complete() {
+    let fixture = Fixture::new();
+    let mut client = Client::new(&mut fixture.command(&["mcp"]));
+    client.tool(
+        1,
+        "delegate_run",
+        json!({
+            "thread": "worker", "request": {"goal": "Check the page"},
+            "close_on_complete": true, "timeout_sec": 5
+        }),
+    );
+    assert_eq!(success(&client.receive(TEST_TIMEOUT), 1)["status"], "pass");
+    assert!(fixture.registry()["worker"]["finished_at"].is_string());
+
+    client.tool(
+        2,
+        "delegate_start",
+        json!({
+            "thread": "other", "request": {"goal": "early"}, "close_on_complete": true
+        }),
+    );
+    let started = client.receive(TEST_TIMEOUT);
+    let job = success(&started, 2)["job_id"].as_str().unwrap();
+    wait_until_running(&fixture, job);
+    assert!(fixture.registry()["other"].is_null());
+    let dispatch = fixture.ledger(job)["dispatch_message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(dispatch.contains("mcp__codex_app__set_thread_title"));
+    assert!(dispatch.contains("Safe to archive."));
+    fixture.finish_turn("other");
+    client.tool(3, "delegate_wait", json!({"job_id": job, "timeout_sec": 5}));
+    assert_eq!(success(&client.receive(TEST_TIMEOUT), 3)["status"], "pass");
+    assert!(fixture.registry()["other"]["finished_at"].is_string());
+    client.shutdown();
+}
+
+#[test]
+fn finish_supports_queue_only_discovery_and_cancellation() {
+    let fixture = Fixture::new();
+    let mut client = Client::new(&mut fixture.command(&["mcp"]));
+    client.tool(
+        1,
+        "delegate_threads",
+        json!({
+            "action": "finish", "thread": "worker", "no_wait": true
+        }),
+    );
+    assert_eq!(
+        success(&client.receive(TEST_TIMEOUT), 1),
+        &json!({
+            "thread_id": "worker",
+            "finished": true,
+            "notice_queued": true,
+            "archivable_title": "✅ [Archivable] worker",
+            "safe_to_archive": true
+        })
+    );
+    let turn = fixture.active_turn("worker").unwrap();
+    let ledger = fixture.ledger(turn.strip_prefix("turn-").unwrap());
+    assert!(
+        ledger["dispatch_message"]
+            .as_str()
+            .unwrap()
+            .ends_with("All delegated tasks completed. Safe to archive.")
+    );
+    assert!(
+        Locks::try_acquire(
+            &fixture.path("broker/locks"),
+            &["thread-worker".into()],
+            "probe"
+        )
+        .unwrap()
+        .is_some()
+    );
+
+    client.tool(2, "delegate_threads", json!({"action": "list"}));
+    assert_eq!(
+        success(&client.receive(TEST_TIMEOUT), 2)["threads"],
+        json!([])
+    );
+    client.tool(
+        3,
+        "delegate_threads",
+        json!({"action": "list", "include_finished": true}),
+    );
+    assert_eq!(
+        success(&client.receive(TEST_TIMEOUT), 3)["threads"][0]["thread_id"],
+        "worker"
+    );
+    fixture.finish_turn("worker");
+
+    client.tool(4, "delegate_threads", json!({
+        "action": "finish", "thread": "other", "summary": "All rounds checked", "timeout_sec": 30
+    }));
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while !fixture.registry()["other"]["finished_at"].is_string() {
+        assert!(Instant::now() < deadline, "archive notice was not queued");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let keys = ["thread-other".into()];
+    assert!(
+        Locks::try_acquire(&fixture.path("broker/locks"), &keys, "probe")
+            .unwrap()
+            .is_none()
+    );
+    client.send(
+        json!({"jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":4}}),
+    );
+    let deadline = Instant::now() + RAPID;
+    while Locks::try_acquire(&fixture.path("broker/locks"), &keys, "probe")
+        .unwrap()
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "cancelled finish retained the thread lock"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(fixture.active_turn("other").is_some());
+    fixture.finish_turn("other");
     client.shutdown();
 }
 

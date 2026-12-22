@@ -82,6 +82,27 @@ impl Fixture {
             [thread],
         ).unwrap(), 1);
     }
+
+    pub fn registry(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.path("broker/registry.json")).unwrap()).unwrap()
+    }
+
+    pub fn ledger(&self, job: &str) -> Value {
+        let path = self.path(&format!("broker/jobs/{job}/job.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    pub fn active_turn(&self, thread: &str) -> Option<String> {
+        use rusqlite::OptionalExtension;
+        self.history
+            .query_row(
+                "SELECT turn_id FROM thread_turns WHERE thread_id = ?1 AND status = 'inProgress'",
+                [thread],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+    }
 }
 
 fn success(output: Output) -> Value {
@@ -146,7 +167,8 @@ pub fn fake_backend() {
             params![job, thread, json!({"text": message}).to_string()],
         )
         .unwrap();
-    if thread != "hub" {
+    let finish_notice = ledger["plan"]["kind"] == "finish";
+    if thread != "hub" && !finish_notice {
         let spec: Value =
             serde_json::from_slice(&fs::read(dir.join("spec.json")).unwrap()).unwrap();
         if spec["goal"] == "unattributed" {
@@ -174,7 +196,11 @@ pub fn fake_backend() {
             } else {
                 cwd
             };
-            let title = request["title"].as_str().unwrap_or("Child");
+            let title = if cwd.ends_with("/default-title") {
+                "Ready"
+            } else {
+                request["title"].as_str().unwrap_or("Child")
+            };
             state
                 .execute(
                     "INSERT INTO threads VALUES (?1, 'vscode', ?2, ?3, 0)",
@@ -199,6 +225,8 @@ pub fn fake_backend() {
                 "error":"no exact local project"})
         };
         publish(&dir, "spawn.json", &receipt);
+    } else if finish_notice {
+        return;
     } else {
         let spec: Value =
             serde_json::from_slice(&fs::read(dir.join("spec.json")).unwrap()).unwrap();
@@ -210,7 +238,13 @@ pub fn fake_backend() {
                 &json!({
                     "schema_version":"v1", "job_id":job,
                     "attempt_id":if goal == "invalid" { "wrong-id" } else { attempt },
-                    "thread_id":thread, "status":"pass", "summary":"fake passed"
+                    "thread_id":thread,
+                    "status":match goal {
+                        "blocked_needs_user" | "fail" | "timeout" => goal,
+                        _ => "pass",
+                    },
+                    "summary":"fake result",
+                    "next_action_hint":(goal == "blocked_needs_user").then_some("Sign in")
                 }),
             );
         }

@@ -44,6 +44,9 @@ pub enum Command {
         /// Optional resource lock key for tasks sharing a window/app.
         #[arg(long)]
         lock_key: Option<String>,
+        /// Mark the worker finished after a terminal result that needs no user input.
+        #[arg(long)]
+        close: bool,
         /// Overall wait timeout in seconds.
         #[arg(long, default_value_t = 900)]
         timeout_sec: u64,
@@ -58,6 +61,9 @@ pub enum Command {
         idempotency_key: Option<String>,
         #[arg(long)]
         lock_key: Option<String>,
+        /// Mark the worker finished after a terminal result that needs no user input.
+        #[arg(long)]
+        close: bool,
     },
     /// Wait for an existing job to finish without LLM polling.
     Wait {
@@ -101,6 +107,19 @@ pub enum ThreadCommand {
     List {
         #[arg(long)]
         cwd: Option<PathBuf>,
+        #[arg(long)]
+        include_finished: bool,
+    },
+    /// Mark a worker finished and post an archive notice in Codex Desktop.
+    Finish {
+        #[arg(long)]
+        thread: String,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        no_wait: bool,
+        #[arg(long, default_value_t = 60)]
+        timeout_sec: u64,
     },
 }
 
@@ -127,12 +146,14 @@ mod tests {
                 timeout_sec,
                 lock_key,
                 idempotency_key,
+                close,
             } => {
                 assert_eq!(thread, "01a299cc-217d-70e2-b4d6-db1d8a59f5bc");
                 assert_eq!(spec, PathBuf::from("/tmp/spec.json"));
                 assert_eq!(timeout_sec, 900);
                 assert!(lock_key.is_none());
                 assert!(idempotency_key.is_none());
+                assert!(!close);
             }
             other => panic!("unexpected command: {other:?}"),
         }
